@@ -17,16 +17,42 @@ class GameStats {
     this.averageScore = 0.0,
   });
 
-  /// Create GameStats from JSON data
-  factory GameStats.fromJson(Map<String, dynamic> json) {
+  /// Reads one saved entry. A value that cannot be used is taken from [backup]
+  /// instead, so that it never costs the other values.
+  factory GameStats.fromJson(Map<String, dynamic> json,
+      {String? gameID, GameStats? backup}) {
+    final played = readCount(json['gamesPlayed']) ?? backup?.gamesPlayed ?? 0;
+    final best = readCount(json['bestScore']) ?? backup?.bestScore ?? 0;
+    final total = readCount(json['totalScore']) ?? backup?.totalScore ?? 0;
+    final id = json['gameID'];
     return GameStats(
-      gameID: json['gameID'] as String,
-      gamesPlayed: json['gamesPlayed'] as int? ?? 0,
-      bestScore: json['bestScore'] as int? ?? 0,
-      totalScore: (json['totalScore'] as num?)?.toDouble() ?? 0.0,
-      averageScore: (json['averageScore'] as num?)?.toDouble() ?? 0.0,
+      gameID: gameID ?? (id is String ? id : ''),
+      gamesPlayed: played.toInt(),
+      bestScore: best.toInt(),
+      totalScore: total.toDouble(),
+      averageScore: played > 0 ? total / played : 0,
     );
   }
+
+  /// A number that is not negative, or null when [value] is anything else.
+  static num? readCount(Object? value) {
+    final number = switch (value) {
+      num() => value,
+      String() => num.tryParse(value),
+      _ => null,
+    };
+    return number != null && number.isFinite && number >= 0 ? number : null;
+  }
+
+  /// True when [json] was saved completely by this app.
+  static bool isIntact(Object? json) =>
+      json is Map<String, dynamic> &&
+      json['gamesPlayed'] is int &&
+      json['bestScore'] is int &&
+      readCount(json['gamesPlayed']) != null &&
+      readCount(json['bestScore']) != null &&
+      json['totalScore'] is num &&
+      readCount(json['totalScore']) != null;
 
   /// Convert GameStats to JSON for persistence
   Map<String, dynamic> toJson() {
@@ -97,7 +123,7 @@ class GameStats {
 
   @override
   String toString() {
-    return 'GameStats(gameID: $gameID, gamesPlayed: $gamesPlayed, bestScore: $bestScore, averageScore: ${formattedAverageScore})';
+    return 'GameStats(gameID: $gameID, gamesPlayed: $gamesPlayed, bestScore: $bestScore, averageScore: $formattedAverageScore)';
   }
 
   @override
@@ -132,24 +158,41 @@ class GameStatsCollection {
     return jsonEncode(jsonMap);
   }
 
-  /// Convert JSON string to map of GameStats
-  static Map<String, GameStats> decodeStatsMap(String jsonString) {
-    if (jsonString.isEmpty) return {};
-    
+  /// Reads saved statistics entry by entry. What is damaged comes from
+  /// [backup]; `intact` tells whether nothing had to be repaired.
+  static ({Map<String, GameStats> stats, bool intact}) decode(
+      String text, Map<String, GameStats> backup) {
+    Object? json;
     try {
-      final Map<String, dynamic> jsonMap = jsonDecode(jsonString);
-      final Map<String, GameStats> stats = {};
-      
-      jsonMap.forEach((key, value) {
-        if (value is Map<String, dynamic>) {
-          stats[key] = GameStats.fromJson(value);
-        }
-      });
-      
-      return stats;
-    } catch (e) {
-      // Return empty map if decoding fails
-      return {};
+      json = jsonDecode(text);
+    } catch (_) {
+      // Handled below, like any other content that is not a map.
     }
+    if (json is Map<String, dynamic>) {
+      return (
+        stats: {
+          for (final MapEntry(:key, :value) in json.entries)
+            if (value is Map<String, dynamic>)
+              key: GameStats.fromJson(value, gameID: key, backup: backup[key])
+            else if (backup[key] case final saved?)
+              key: saved,
+        },
+        intact: json.values.every(GameStats.isIntact),
+      );
+    }
+    // Not JSON as a whole, for example cut off: keep every entry that is.
+    final found = <String, GameStats>{};
+    for (final match in RegExp(r'"([^"]+)"\s*:\s*(\{[^{}]*\})').allMatches(text)) {
+      final key = match[1]!;
+      try {
+        found[key] = GameStats.fromJson(
+            jsonDecode(match[2]!) as Map<String, dynamic>,
+            gameID: key,
+            backup: backup[key]);
+      } catch (_) {
+        // The backup has it, or nobody does.
+      }
+    }
+    return (stats: {...backup, ...found}, intact: false);
   }
 }

@@ -1,317 +1,268 @@
-
 import 'dart:async';
-import 'dart:math';
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
-import 'package:google_fonts/google_fonts.dart';
-import 'package:audioplayers/audioplayers.dart';
-import 'package:vibration/vibration.dart';
-import '../../app_shell.dart'; // For galaxy background painters
-import '../../services/game_prefs_service.dart';
+
+import '../../core/app_theme.dart';
+import '../../core/cosmic.dart';
+import '../../core/fx.dart';
+import '../../core/game_results.dart';
+import '../../core/motion.dart';
+import '../../core/pause.dart';
+import '../../core/speak.dart';
 import '../../services/stats_service.dart';
 
-enum GameState { waiting, sequence, playing, gameOver }
+enum _Phase { ready, watching, playing, over }
 
 class SimonSaysScreen extends StatefulWidget {
-  const SimonSaysScreen({super.key});
+  /// Fixes the sequence in tests.
+  final math.Random? random;
+
+  const SimonSaysScreen({super.key, this.random});
 
   @override
   State<SimonSaysScreen> createState() => _SimonSaysScreenState();
 }
 
-class _SimonSaysScreenState extends State<SimonSaysScreen> with TickerProviderStateMixin {
-  // Game Logic
-  GameState _gameState = GameState.waiting;
-  int _score = 0;
-  int _bestScore = 0;
+class _SimonSaysScreenState extends State<SimonSaysScreen>
+    with RunRecorder, PausesWhenInactive {
+  static const _colors = [
+    Color(0xFFFF4D6A),
+    Color(0xFF3D9BFF),
+    Color(0xFFFFC531),
+    Color(0xFF2FCB8A),
+  ];
+  static const _names = ['Red', 'Blue', 'Yellow', 'Green'];
+
+  late final _random = widget.random ?? math.Random();
   final List<int> _sequence = [];
-  int _playerIndex = 0;
-  final Random _random = Random();
-  final AudioPlayer _audioPlayer = AudioPlayer();
+  _Phase _phase = _Phase.ready;
+  int _position = 0;
+  int _score = 0;
+  int _lit = -1;
 
-  // Button Animation
-  int _highlightedButton = -1; // -1 means none
+  /// Position in the pattern being shown.
+  int _shown = 0;
 
-  // Galaxy Background Animations
-  late AnimationController _backgroundController;
-
-  final List<Color> _buttonColors = [
-    Colors.red.shade600,
-    Colors.blue.shade600,
-    Colors.yellow.shade600,
-    Colors.green.shade600,
-  ];
-
-  final List<Color> _buttonHighlightColors = [
-    Colors.red.shade300,
-    Colors.blue.shade300,
-    Colors.yellow.shade300,
-    Colors.green.shade300,
-  ];
+  // One pending step at a time, cancelled when the player leaves.
+  Timer? _step;
+  Timer? _flash;
 
   @override
-  void initState() {
-    super.initState();
-    _loadBestScore();
-    _backgroundController = AnimationController(
-      duration: const Duration(seconds: 45),
-      vsync: this,
-    )..repeat();
-  }
+  String get gameTitle => 'Simon Says';
+  @override
+  String get statId => StatsService.gameSimonSays;
+  @override
+  int get runScore => _score;
 
   @override
   void dispose() {
-    _backgroundController.dispose();
-    _audioPlayer.dispose();
+    _step?.cancel();
+    _flash?.cancel();
     super.dispose();
   }
-  
-  Future<void> _playSound(int index) async {
-    try {
-      // Simple pitch variation for different buttons
-      await _audioPlayer.play(AssetSource('audio/move.mp3'), volume: 0.8);
-      await _audioPlayer.setPlaybackRate(1.0 + (index * 0.2));
-    } catch (e) {
-      debugPrint("Error playing sound: $e");
-    }
+
+  @override
+  void onAppInactive() {
+    if (_phase != _Phase.watching) return;
+    _step?.cancel();
+    setState(() => _lit = -1);
   }
 
-  void _startGame() {
+  /// The pattern goes on with the color that was interrupted.
+  @override
+  void onAppResumed() {
+    if (_phase != _Phase.watching) return;
+    _step?.cancel();
+    _step = Timer(const Duration(milliseconds: 750), () => _show(_shown));
+  }
+
+  void _start() {
+    beginRun();
     setState(() {
-      _score = 0;
       _sequence.clear();
-      _gameState = GameState.sequence;
+      _score = 0;
     });
-    _addNewStep();
+    _nextRound();
   }
 
-  void _addNewStep() {
+  void _nextRound() {
     _sequence.add(_random.nextInt(4));
-    _playSequence();
+    _shown = 0;
+    setState(() => _phase = _Phase.watching);
+    _step = Timer(const Duration(milliseconds: 750), () => _show(0));
   }
 
-  Future<void> _playSequence() async {
-    await Future.delayed(const Duration(milliseconds: 700));
-    for (int i = 0; i < _sequence.length; i++) {
+  void _show(int index) {
+    _shown = index;
+    if (index == _sequence.length) {
       setState(() {
-        _highlightedButton = _sequence[i];
+        _phase = _Phase.playing;
+        _position = 0;
       });
-      _playSound(_sequence[i]);
-      await Future.delayed(const Duration(milliseconds: 400));
-      setState(() {
-        _highlightedButton = -1;
-      });
-      await Future.delayed(const Duration(milliseconds: 200));
+      return;
     }
-    setState(() {
-      _gameState = GameState.playing;
-      _playerIndex = 0;
+    // Longer sequences play a little faster.
+    final on = math.max(220, 430 - _sequence.length * 14);
+    setState(() => _lit = _sequence[index]);
+    Fx.tone(_sequence[index]);
+    speak(context, _names[_sequence[index]]);
+    _step = Timer(Duration(milliseconds: on), () {
+      setState(() => _lit = -1);
+      _step = Timer(const Duration(milliseconds: 160), () => _show(index + 1));
     });
   }
 
-  void _handlePlayerTap(int index) {
-    if (_gameState != GameState.playing) return;
-
-    _playSound(index);
-    _flashButton(index);
-
-    if (_sequence[_playerIndex] == index) {
-      _playerIndex++;
-      if (_playerIndex >= _sequence.length) {
-        // Round complete
-        setState(() {
-          _score++;
-          _gameState = GameState.sequence;
-        });
-        _addNewStep();
-      }
-    } else {
-      // Game Over
-      _gameOver();
+  void _tap(int index) {
+    if (_phase != _Phase.playing) return;
+    if (_sequence[_position] != index) {
+      unawaited(_gameOver());
+      return;
+    }
+    Fx.tone(index);
+    setState(() => _lit = index);
+    _flash?.cancel();
+    _flash = Timer(const Duration(milliseconds: 180),
+        () => setState(() => _lit = -1));
+    if (++_position == _sequence.length) {
+      setState(() => _score++);
+      _nextRound();
     }
   }
 
-  void _flashButton(int index) async {
-     setState(() => _highlightedButton = index);
-     await Future.delayed(const Duration(milliseconds: 200));
-     if(mounted) setState(() => _highlightedButton = -1);
-  }
-
-  void _gameOver() async {
-    Vibration.vibrate(duration: 400);
-    _updateBestScore();
-    // Record game result in centralized stats
-    await StatsService().recordGameResult(
-      gameID: StatsService.gameSimonSays,
+  Future<void> _gameOver() async {
+    setState(() => _phase = _Phase.over);
+    Fx.bad();
+    final newBest = await finishRun();
+    if (!mounted) return;
+    await showResultDialog(
+      context,
+      title: 'Wrong color',
+      message: 'It was ${_names[_sequence[_position]].toLowerCase()}',
       score: _score,
+      best: math.max(best, _score),
+      newBest: newBest,
+      color: AppColors.violet,
+      actions: [
+        ResultAction('Play again', _start, icon: Icons.replay_rounded),
+        ResultAction('Back to menu', () => Navigator.of(context).pop()),
+      ],
     );
-    setState(() {
-      _gameState = GameState.gameOver;
-    });
-  }
-
-  Future<void> _loadBestScore() async {
-    _bestScore = await GamePrefsService.getBestScoreSimonSays();
-    setState(() {});
-  }
-
-  Future<void> _updateBestScore() async {
-    await GamePrefsService.setBestScoreSimonSays(_score);
-    _loadBestScore();
   }
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: Colors.transparent,
-      appBar: AppBar(
-        backgroundColor: Colors.transparent,
-        elevation: 0,
-        title: Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          children: [
-            Text(
-              'Simon Says',
-              style: GoogleFonts.orbitron(
-                color: Colors.white,
-                fontWeight: FontWeight.bold,
-              ),
-            ),
-             Text(
-              'Best: $_bestScore',
-              style: GoogleFonts.orbitron(
-                color: Colors.white70,
-                fontSize: 16,
-              ),
-            ),
-          ],
-        ),
-      ),
-      body: Stack(
+    return GameScaffold(
+      title: 'Simon Says',
+      child: Column(
         children: [
-          AnimatedGalaxyBackground(controller: _backgroundController),
-          Center(
-            child: _buildGameUI(),
+          StatRow([
+            StatPill(label: 'ROUNDS', value: '$_score', color: AppColors.teal),
+            StatPill(
+                label: 'BEST',
+                value: '${math.max(best, _score)}',
+                color: AppColors.gold),
+          ]),
+          const SizedBox(height: 20),
+          Text(
+            switch (_phase) {
+              _Phase.ready => 'Repeat the pattern',
+              _Phase.watching => 'Watch…',
+              _Phase.playing => 'Your turn  $_position/${_sequence.length}',
+              _Phase.over => 'Game over',
+            },
+            style: AppText.display(24),
+          ),
+          Expanded(
+            child: Center(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 420),
+                child: AspectRatio(
+                  aspectRatio: 1,
+                  child: Stack(
+                    alignment: Alignment.center,
+                    children: [
+                      Column(
+                        children: [
+                          for (final row in [
+                            [0, 1],
+                            [2, 3],
+                          ])
+                            Expanded(
+                              child: Row(children: [
+                                for (final i in row) Expanded(child: _pad(i)),
+                              ]),
+                            ),
+                        ],
+                      ),
+                      Container(
+                        width: 104,
+                        height: 104,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: AppColors.night,
+                          border: Border.all(
+                              color: Colors.white.withValues(alpha: .15),
+                              width: 3),
+                        ),
+                        child: _phase == _Phase.ready
+                            ? Pressable(
+                                label: 'Start',
+                                onTap: _start,
+                                child: const Icon(Icons.play_arrow_rounded,
+                                    size: 62, color: Colors.white),
+                              )
+                            : Center(
+                                child: Text('$_score',
+                                    style: AppText.display(40))),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
           ),
         ],
       ),
     );
   }
 
-  Widget _buildGameUI() {
-    switch (_gameState) {
-      case GameState.waiting:
-        return _buildStartMenu("Start Game");
-      case GameState.gameOver:
-        return _buildStartMenu("Game Over! Score: $_score\nPlay Again?");
-      case GameState.sequence:
-      case GameState.playing:
-        return _buildGameGrid();
-    }
-  }
-
-  Widget _buildStartMenu(String text) {
-    return Column(
-      mainAxisAlignment: MainAxisAlignment.center,
-      children: [
-         Text(
-          'Score: $_score',
-          style: GoogleFonts.orbitron(
-            color: Colors.white,
-            fontSize: 32,
-            fontWeight: FontWeight.bold,
-          ),
-        ),
-        if (_gameState != GameState.waiting)
-          Text(
-            'Best: $_bestScore',
-            style: GoogleFonts.orbitron(
-              color: Colors.white70,
-              fontSize: 22,
+  Widget _pad(int index) {
+    final color = _colors[index];
+    final lit = _lit == index;
+    const big = Radius.circular(120);
+    const small = Radius.circular(18);
+    return Semantics(
+      button: true,
+      label: _names[index],
+      child: GestureDetector(
+        key: ValueKey('pad$index'),
+        onTapDown: (_) => _tap(index),
+        child: AnimatedScale(
+          scale: lit && !context.reduceMotion ? 1.03 : 1,
+          duration: const Duration(milliseconds: 90),
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 90),
+            margin: const EdgeInsets.all(6),
+            decoration: BoxDecoration(
+              color: lit
+                  ? Color.lerp(color, Colors.white, .5)
+                  : Color.lerp(color, Colors.black, .25),
+              borderRadius: BorderRadius.only(
+                topLeft: index == 0 ? big : small,
+                topRight: index == 1 ? big : small,
+                bottomLeft: index == 2 ? big : small,
+                bottomRight: index == 3 ? big : small,
+              ),
+              boxShadow: [
+                BoxShadow(
+                    color: color.withValues(alpha: lit ? .8 : 0),
+                    blurRadius: 34),
+              ],
             ),
           ),
-        const SizedBox(height: 80),
-        ElevatedButton(
-          style: ElevatedButton.styleFrom(
-            backgroundColor: Colors.deepPurple.withValues(alpha: 0.5),
-            padding: const EdgeInsets.symmetric(horizontal: 40, vertical: 20),
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(20),
-              side: const BorderSide(color: Colors.white, width: 2),
-            ),
-          ),
-          onPressed: _startGame,
-          child: Text(
-            text,
-            textAlign: TextAlign.center,
-            style: GoogleFonts.orbitron(fontSize: 20, color: Colors.white),
-          ),
         ),
-      ],
-    );
-  }
-
-  Widget _buildGameGrid() {
-    return Column(
-      mainAxisAlignment: MainAxisAlignment.center,
-      children: [
-        Text(
-          'Score: $_score',
-          style: GoogleFonts.orbitron(
-            color: Colors.white,
-            fontSize: 32,
-            fontWeight: FontWeight.bold,
-            shadows: [const Shadow(blurRadius: 10, color: Colors.cyanAccent)],
-          ),
-        ),
-        const SizedBox(height: 10),
-         Text(
-          'Best: $_bestScore',
-          style: GoogleFonts.orbitron(
-            color: Colors.white70,
-            fontSize: 20,
-          ),
-        ),
-        const SizedBox(height: 40),
-        SizedBox(
-          width: 300,
-          height: 300,
-          child: GridView.builder(
-            gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-              crossAxisCount: 2,
-              mainAxisSpacing: 20,
-              crossAxisSpacing: 20,
-            ),
-            itemCount: 4,
-            physics: const NeverScrollableScrollPhysics(),
-            itemBuilder: (context, index) {
-              return GestureDetector(
-                onTap: () => _handlePlayerTap(index),
-                child: AnimatedContainer(
-                  duration: const Duration(milliseconds: 150),
-                  decoration: BoxDecoration(
-                    color: _highlightedButton == index
-                        ? _buttonHighlightColors[index]
-                        : _buttonColors[index],
-                    borderRadius: BorderRadius.circular(16),
-                     boxShadow: [
-                      BoxShadow(
-                        color: _highlightedButton == index
-                          ? _buttonHighlightColors[index].withValues(alpha: 0.8)
-                          : Colors.transparent,
-                        blurRadius: 15,
-                        spreadRadius: 5,
-                      ),
-                    ],
-                  ),
-                ),
-              );
-            },
-          ),
-        ),
-         const SizedBox(height: 40),
-         if (_gameState == GameState.sequence)
-          const CircularProgressIndicator(color: Colors.white),
-      ],
+      ),
     );
   }
 }

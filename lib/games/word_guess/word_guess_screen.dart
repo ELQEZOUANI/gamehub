@@ -1,215 +1,247 @@
-import 'dart:math';
+import 'dart:async';
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
-import 'package:google_fonts/google_fonts.dart';
-import 'package:audioplayers/audioplayers.dart';
-import 'word_list.dart';
-import '../../app_shell.dart';
+
+import '../../core/app_theme.dart';
+import '../../core/cosmic.dart';
+import '../../core/fx.dart';
+import '../../core/game_results.dart';
+import '../../core/motion.dart';
+import '../../core/speak.dart';
 import '../../services/stats_service.dart';
+import 'word_list.dart';
 
 class WordGuessScreen extends StatefulWidget {
-  const WordGuessScreen({super.key});
+  /// Fixes the word in tests.
+  final String? word;
+
+  const WordGuessScreen({super.key, this.word});
 
   @override
   State<WordGuessScreen> createState() => _WordGuessScreenState();
 }
 
-class _WordGuessScreenState extends State<WordGuessScreen> with TickerProviderStateMixin {
-  late AnimationController _backgroundController;
-  final AudioPlayer _audioPlayer = AudioPlayer();
+class _WordGuessScreenState extends State<WordGuessScreen> {
+  static const _maxLives = 6;
+  static const _rows = ['QWERTYUIOP', 'ASDFGHJKL', 'ZXCVBNM'];
 
+  final _random = math.Random();
+  final Set<String> _guessed = {};
   String _word = '';
   String _category = '';
-  final Set<String> _guessedLetters = {};
-  int _lives = 6;
-  bool _isGameOver = false;
-  bool _didWin = false;
+  int _lives = _maxLives;
+  int _streak = 0;
+  bool _over = false;
 
   @override
   void initState() {
     super.initState();
-    _backgroundController = AnimationController(vsync: this, duration: const Duration(seconds: 50))..repeat();
-    _startNewGame();
+    _pickWord();
   }
 
-  @override
-  void dispose() {
-    _backgroundController.dispose();
-    _audioPlayer.dispose();
-    super.dispose();
-  }
-
-  void _startNewGame() {
-    final random = Random();
+  void _pickWord() {
+    final previous = _word;
     final categories = WordList.categories.keys.toList();
-    _category = categories[random.nextInt(categories.length)];
-    final words = WordList.categories[_category]!;
-    _word = words[random.nextInt(words.length)];
-
-    setState(() {
-      _guessedLetters.clear();
-      _lives = 6;
-      _isGameOver = false;
-      _didWin = false;
-    });
+    do {
+      _category = categories[_random.nextInt(categories.length)];
+      final words = WordList.categories[_category]!;
+      _word = words[_random.nextInt(words.length)];
+    } while (_word == previous);
+    _word = widget.word ?? _word;
+    _guessed.clear();
+    _lives = _maxLives;
+    _over = false;
   }
 
-  void _guessLetter(String letter) {
-    if (_isGameOver || _guessedLetters.contains(letter)) return;
-
+  void _guess(String letter) {
+    if (_over || !_guessed.add(letter)) return;
+    final hit = _word.contains(letter);
     setState(() {
-      _guessedLetters.add(letter);
-      if (!_word.contains(letter)) {
-        _lives--;
-        _playSound('move.mp3');
-      } else {
-        _playSound('merge.mp3');
-      }
-
-      _checkGameState();
+      if (!hit) _lives--;
     });
-  }
-  
-  void _checkGameState() async {
-    bool wordGuessed = _word.split('').every((letter) => _guessedLetters.contains(letter));
-    if (wordGuessed) {
-      _isGameOver = true;
-      _didWin = true;
-      // Update stats: simple score as remaining lives * word length
-      final score = _lives * _word.length;
-      await StatsService().recordGameResult(
-        gameID: StatsService.gameWordGuess,
-        score: score,
-      );
-    } else if (_lives <= 0) {
-      _isGameOver = true;
-      _didWin = false;
-      // Record a game played even if loss (score = 0)
-      await StatsService().recordGameResult(
-        gameID: StatsService.gameWordGuess,
-        score: 0,
-      );
+    final count = letter.allMatches(_word).length;
+    speak(
+        context,
+        hit
+            ? '$letter, yes${count > 1 ? ', $count times' : ''}'
+            : '$letter, no. $_lives lives left');
+    final won = _word.split('').every(_guessed.contains);
+    if (won || _lives == 0) {
+      setState(() => _over = true);
+      unawaited(_end(won));
+    } else {
+      hit ? Fx.good() : Fx.bad();
     }
   }
 
-  Future<void> _playSound(String sound) async {
-    try {
-      await _audioPlayer.play(AssetSource('audio/$sound'));
-    } catch (e) { /* ... */ }
+  Future<void> _end(bool won) async {
+    won ? Fx.good() : Fx.bad();
+    _streak = won ? _streak + 1 : 0;
+    final score = won ? _lives * _word.length : 0;
+    final newBest = await GameResults.record(
+      gameTitle: 'Word Guess',
+      statId: StatsService.gameWordGuess,
+      score: score,
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 550));
+    if (!mounted) return;
+    await showResultDialog(
+      context,
+      title: won ? 'You got it!' : 'Out of lives',
+      message: won
+          ? '$_word${_streak > 1 ? '  •  $_streak in a row' : ''}'
+          : 'The word was $_word',
+      score: score,
+      best: StatsService().getBestScore(gameID: StatsService.gameWordGuess),
+      newBest: newBest,
+      celebrate: won,
+      color: AppColors.coral,
+      actions: [
+        ResultAction('Next word', () => setState(_pickWord),
+            icon: Icons.arrow_forward_rounded),
+        ResultAction('Back to menu', () => Navigator.of(context).pop()),
+      ],
+    );
   }
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: Colors.transparent,
-      appBar: AppBar(
-        title: Text('Word Guess', style: GoogleFonts.orbitron(color: Colors.white)),
-        backgroundColor: Colors.transparent,
-        elevation: 0,
-      ),
-      body: Stack(
-        children: [
-          AnimatedGalaxyBackground(controller: _backgroundController),
-          Center(
-            child: _isGameOver ? _buildGameOverMenu() : _buildGameInterface(),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildGameInterface() {
-    return SingleChildScrollView(
-      child: Padding(
-        padding: const EdgeInsets.all(20.0),
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Text('Category: $_category', style: GoogleFonts.poppins(color: Colors.white70, fontSize: 18)),
-            const SizedBox(height: 20),
-            Text('Lives: $_lives ❤️', style: GoogleFonts.orbitron(color: Colors.white, fontSize: 24, fontWeight: FontWeight.bold)),
-            const SizedBox(height: 40),
-            _buildWordDisplay(),
-            const SizedBox(height: 40),
-            _buildKeyboard(),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildWordDisplay() {
-    return Wrap(
-      spacing: 10,
-      runSpacing: 10,
-      alignment: WrapAlignment.center,
-      children: _word.split('').map((letter) {
-        return Container(
-          width: 40,
-          height: 50,
-          decoration: BoxDecoration(
-            color: Colors.white.withValues(alpha:0.1),
-            borderRadius: BorderRadius.circular(8),
-            border: Border.all(color: Colors.white30),
-          ),
-          child: Center(
-            child: Text(
-              _guessedLetters.contains(letter) ? letter : '',
-              style: GoogleFonts.orbitron(fontSize: 28, color: Colors.white, fontWeight: FontWeight.bold),
-            ),
-          ),
-        );
-      }).toList(),
-    );
-  }
-
-  Widget _buildKeyboard() {
-    return Wrap(
-      alignment: WrapAlignment.center,
-      spacing: 8,
-      runSpacing: 8,
-      children: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('').map((letter) {
-        final bool isGuessed = _guessedLetters.contains(letter);
-        return ElevatedButton(
-          style: ElevatedButton.styleFrom(
-            backgroundColor: isGuessed ? Colors.white30 : Colors.deepPurple.withValues(alpha:0.5),
-            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-            padding: const EdgeInsets.all(12),
-          ),
-          onPressed: isGuessed ? null : () => _guessLetter(letter),
-          child: Text(letter, style: GoogleFonts.orbitron(fontSize: 18, color: Colors.white)),
-        );
-      }).toList(),
-    );
-  }
-
-  Widget _buildGameOverMenu() {
-    return Container(
-       padding: const EdgeInsets.all(30),
-        decoration: BoxDecoration(
-          color: Colors.black.withValues(alpha:0.6),
-          borderRadius: BorderRadius.circular(20),
-        ),
+    return GameScaffold(
+      title: 'Word Guess',
+      accent: AppColors.coral,
       child: Column(
-        mainAxisSize: MainAxisSize.min,
         children: [
-          Text(
-            _didWin ? 'You Win! 🎉' : 'Game Over! 💀',
-            style: GoogleFonts.orbitron(fontSize: 32, color: Colors.white, fontWeight: FontWeight.bold),
-          ),
-          const SizedBox(height: 10),
-          Text('The word was:', style: GoogleFonts.poppins(color: Colors.white70)),
-          Text(_word, style: GoogleFonts.orbitron(fontSize: 24, color: Colors.cyanAccent, fontWeight: FontWeight.bold)),
-          const SizedBox(height: 30),
-          ElevatedButton.icon(
-            icon: const Icon(Icons.refresh),
-            label: Text('Play Again', style: GoogleFonts.orbitron(fontWeight: FontWeight.bold)),
-            style: ElevatedButton.styleFrom(
-              backgroundColor: _didWin ? Colors.green : Colors.red,
-              padding: const EdgeInsets.symmetric(horizontal: 30, vertical: 15),
+          Panel(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+            child: Row(
+              children: [
+                Expanded(child: Text(_category, style: AppText.display(20))),
+                Semantics(
+                  label: '$_lives lives left',
+                  excludeSemantics: true,
+                  child: Row(
+                    children: [
+                      for (var i = 0; i < _maxLives; i++)
+                        AnimatedScale(
+                          scale: i < _lives ? 1 : .75,
+                          duration: context.motion(250),
+                          child: Icon(Icons.favorite_rounded,
+                              size: 23,
+                              color: i < _lives
+                                  ? AppColors.coral
+                                  : Colors.white.withValues(alpha: .18)),
+                        ),
+                    ],
+                  ),
+                ),
+              ],
             ),
-            onPressed: _startNewGame,
-          )
+          ),
+          Expanded(
+            child: Center(
+              child: Semantics(
+                label: 'Word: ${[
+                  for (final letter in _word.split(''))
+                    _over || _guessed.contains(letter) ? letter : 'blank',
+                ].join(', ')}',
+                excludeSemantics: true,
+                child: FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Row(
+                  children: [
+                    for (final letter in _word.split('')) _slot(letter),
+                  ],
+                ),
+              ),
+              ),
+            ),
+          ),
+          for (final row in _rows)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: LayoutBuilder(builder: (context, constraints) {
+                final width = math.min(54.0, constraints.maxWidth / 10);
+                return Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    for (final letter in row.split(''))
+                      SizedBox(
+                          width: width, height: 54, child: _key(letter)),
+                  ],
+                );
+              }),
+            ),
         ],
+      ),
+    );
+  }
+
+  Widget _slot(String letter) {
+    final known = _guessed.contains(letter);
+    final shown = known || _over;
+    return Container(
+      width: 46,
+      height: 58,
+      margin: const EdgeInsets.symmetric(horizontal: 4),
+      alignment: Alignment.center,
+      decoration: BoxDecoration(
+        color: shown ? Colors.white : Colors.white.withValues(alpha: .08),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: Colors.white.withValues(alpha: .3), width: 2),
+      ),
+      child: AnimatedSwitcher(
+        duration: context.motion(220),
+        transitionBuilder: (child, animation) =>
+            ScaleTransition(scale: animation, child: child),
+        child: Text(
+          shown ? letter : '',
+          key: ValueKey(shown),
+          style: AppText.display(30,
+              color: known ? AppColors.night : AppColors.coral),
+        ),
+      ),
+    );
+  }
+
+  Widget _key(String letter) {
+    final used = _guessed.contains(letter);
+    final hit = used && _word.contains(letter);
+    return Semantics(
+      button: true,
+      enabled: !used && !_over,
+      label: letter,
+      value: !used
+          ? null
+          : hit
+              ? 'in the word'
+              : 'not in the word',
+      excludeSemantics: true,
+      onTap: used || _over ? null : () => _guess(letter),
+      child: GestureDetector(
+        key: ValueKey('key$letter'),
+        behavior: HitTestBehavior.opaque,
+        onTap: () => _guess(letter),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 2.5),
+          child: AnimatedContainer(
+            duration: context.motion(180),
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              color: hit
+                  ? AppColors.teal
+                  : used
+                      ? Colors.white.withValues(alpha: .05)
+                      : const Color(0xFF38427A),
+              borderRadius: BorderRadius.circular(10),
+            ),
+            child: Text(letter,
+                style: AppText.display(20,
+                    color: hit
+                        ? AppColors.night
+                        : Colors.white.withValues(alpha: used ? .3 : 1))),
+          ),
+        ),
       ),
     );
   }

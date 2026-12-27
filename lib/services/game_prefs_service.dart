@@ -1,39 +1,9 @@
 import 'package:shared_preferences/shared_preferences.dart';
 
 class GamePrefsService {
-  static const String _bestScoreTowerBuilderKey = 'towerBuilder_bestScore';
-  static const String _bestScoreSimonSaysKey = 'simonSays_bestScore';
   static const String _lastPlayedGameKey = 'lastPlayedGame';
   static const String _lastChallengeDateKey = 'lastChallengeDate';
   static const String _dailyChallengeGameKey = 'dailyChallengeGame';
-
-  // Best Score for Tower Builder
-  static Future<int> getBestScoreTowerBuilder() async {
-    final prefs = await SharedPreferences.getInstance();
-    return prefs.getInt(_bestScoreTowerBuilderKey) ?? 0;
-  }
-
-  static Future<void> setBestScoreTowerBuilder(int score) async {
-    final prefs = await SharedPreferences.getInstance();
-    final currentBest = await getBestScoreTowerBuilder();
-    if (score > currentBest) {
-      await prefs.setInt(_bestScoreTowerBuilderKey, score);
-    }
-  }
-
-  // Best Score for Simon Says
-  static Future<int> getBestScoreSimonSays() async {
-    final prefs = await SharedPreferences.getInstance();
-    return prefs.getInt(_bestScoreSimonSaysKey) ?? 0;
-  }
-
-  static Future<void> setBestScoreSimonSays(int score) async {
-    final prefs = await SharedPreferences.getInstance();
-    final currentBest = await getBestScoreSimonSays();
-    if (score > currentBest) {
-      await prefs.setInt(_bestScoreSimonSaysKey, score);
-    }
-  }
 
   // Last Played Game
   static Future<String?> getLastPlayedGame() async {

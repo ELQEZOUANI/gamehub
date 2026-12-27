@@ -32,11 +32,13 @@ class Mission {
 
   // Create Mission from JSON
   factory Mission.fromJson(Map<String, dynamic> json) {
+    final goal = json['goal'] as int;
+    if (goal < 1) throw const FormatException('A mission needs a goal');
     return Mission(
       id: json['id'],
       description: json['description'],
       type: MissionTypeData.fromJson(json['type']),
-      goal: json['goal'],
+      goal: goal,
       progress: json['progress'] ?? 0,
       isCompleted: json['isCompleted'] ?? false,
     );
@@ -49,13 +51,21 @@ class Mission {
     return jsonEncode(jsonList);
   }
 
-  // Create list of missions from JSON string
+  // Create list of missions from JSON string, without the unreadable ones
   static List<Mission> listFromJsonString(String jsonString) {
     if (jsonString.isEmpty) return [];
     
     try {
       final List<dynamic> jsonList = jsonDecode(jsonString);
-      return jsonList.map((json) => Mission.fromJson(json)).toList();
+      final missions = <Mission>[];
+      for (final json in jsonList) {
+        try {
+          missions.add(Mission.fromJson(json));
+        } catch (_) {
+          // One damaged mission must not cost the others.
+        }
+      }
+      return missions;
     } catch (e) {
       return [];
     }

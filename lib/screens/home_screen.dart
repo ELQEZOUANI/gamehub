@@ -1,201 +1,121 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
-import 'package:google_fonts/google_fonts.dart';
 
-import '../games/2048/level_selection_screen.dart';
-import '../games/tic_tac_toe/mode_selection_screen.dart';
-import '../games/rps/rps_screen.dart';
-import '../games/memory/memory_screen.dart';
-import '../games/quick_reaction/quick_reaction_screen.dart';
-import '../games/sketch_it/sketch_it_setup_screen.dart';
-import '../games/simon_says/simon_says_screen.dart';
-
-import '../games/word_guess/word_guess_screen.dart';
-import '../services/game_prefs_service.dart';
-import '../services/interstitial_ad_service.dart';
-import '../services/mission_service.dart';
+import '../core/app_theme.dart';
+import '../core/cosmic.dart';
+import '../core/game_catalog.dart';
+import '../core/game_icon.dart';
+import '../core/motion.dart';
+import '../core/saved_games.dart';
 import '../models/mission.dart';
 import '../models/mission_type.dart';
+import '../services/game_prefs_service.dart';
+import '../services/mission_service.dart';
+import '../services/stats_service.dart';
 
 class HomeScreen extends StatefulWidget {
-  const HomeScreen({super.key});
+  final VoidCallback onSeeAll;
+
+  const HomeScreen({super.key, required this.onSeeAll});
 
   @override
   State<HomeScreen> createState() => _HomeScreenState();
 }
 
-class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
-  late AnimationController _heroController;
-  late AnimationController _floatController;
-  late AnimationController _missionController;
-  late AnimationController _glowController;
-  late Animation<double> _heroAnimation;
-  late Animation<double> _floatAnimation;
-  late Animation<double> _missionStagger;
-  late Animation<double> _glowAnimation;
+class _HomeScreenState extends State<HomeScreen>
+    with IdleLoop {
+  @override
+  Duration get loopPeriod => const Duration(seconds: 4);
 
-  Future<Map<String, dynamic>>? _homeData;
-  final MissionService _missionService = MissionService();
-  List<Mission> _missions = [];
-  bool _openingGame = false;
+  final _stats = StatsService();
+  final _missions = MissionService();
+  late final _changes = Listenable.merge([_stats, _missions]);
 
-  // This map should ideally be managed in a central place
-  final Map<String, Widget> _gameScreens = {
-    '2048': const LevelSelection2048Screen(),
-    'Tic-Tac-Toe': const ModeSelectionScreen(),
-    'Rock Paper Scissors': const RpsScreen(),
-    'Quick Reaction': const QuickReactionScreen(),
-    'Sketch It!': const SketchItSetupScreen(),
-    'Memory Match': const MemoryScreen(),
-    'Simon Says': const SimonSaysScreen(),
+  String _name = 'Player';
+  String _avatar = '😊';
+  GameInfo _daily = gameCatalog.first;
+  GameInfo? _last;
 
-    'Word Guess': const WordGuessScreen(),
-  };
-
-
+  /// Opens the unfinished game of [_last], if there is one.
+  WidgetBuilder? _resume;
 
   @override
   void initState() {
     super.initState();
-    _heroController = AnimationController(duration: const Duration(milliseconds: 1200), vsync: this);
-    _floatController = AnimationController(duration: const Duration(seconds: 3), vsync: this)..repeat(reverse: true);
-    _missionController = AnimationController(duration: const Duration(milliseconds: 2000), vsync: this);
-    _glowController = AnimationController(duration: const Duration(seconds: 2), vsync: this)..repeat(reverse: true);
-    
-    _heroAnimation = CurvedAnimation(parent: _heroController, curve: Curves.easeOutBack);
-    _floatAnimation = CurvedAnimation(parent: _floatController, curve: Curves.easeInOut);
-    _missionStagger = CurvedAnimation(parent: _missionController, curve: Curves.elasticOut);
-    _glowAnimation = CurvedAnimation(parent: _glowController, curve: Curves.easeInOut);
-    
-    _heroController.forward();
-    _initializeMissions();
-    _loadHomeData();
+    // Name, avatar and streak changes all come through the statistics.
+    _changes.addListener(_load);
+    unawaited(_missions.initialize());
   }
 
-  void _loadHomeData() {
-    _homeData = _fetchHomeData();
-  }
-
-  Future<void> _initializeMissions() async {
-    await _missionService.initialize();
-    if (!mounted) return;
-    setState(() {
-      _missions = _missionService.dailyMissions;
-    });
-    // Start mission animations after loading
-    _missionController.forward();
-  }
-
-  Future<Map<String, dynamic>> _fetchHomeData() async {
-    final lastPlayed = await GamePrefsService.getLastPlayedGame();
-    return {
-      'lastPlayed': lastPlayed,
-    };
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // Coming back to this tab: another one may have opened a game.
+    if (TickerMode.valuesOf(context).enabled) unawaited(_load());
   }
 
   @override
   void dispose() {
-    _heroController.dispose();
-    _floatController.dispose();
-    _missionController.dispose();
-    _glowController.dispose();
+    _changes.removeListener(_load);
     super.dispose();
   }
-  
-  Future<void> _navigateToGame(Widget screen, [String? gameTitle]) async {
-    if (_openingGame) return;
-    _openingGame = true;
-    try {
-      final proceed = await InterstitialAdService.instance.showBeforeGame();
-      if (!mounted || !proceed) return;
-      await Navigator.of(context, rootNavigator: true).push(
-        MaterialPageRoute(builder: (context) => screen),
-      ).then((_) async {
-        if (!mounted) return;
-        // Track mission events after returning from a game
-        if (gameTitle != null) {
-          final isNewGame = await _missionService.isGameNewToday(gameTitle);
-        
-          // For now, we'll track with a default score of 1 and let individual games
-          // call trackEvent with actual scores when they finish
-          await _missionService.trackEvent(
-            gameID: gameTitle,
-            score: 1, // Default score - games should call trackEvent with real scores
-            wasNewGame: isNewGame,
-          );
-        }
-      
-        // Refresh home data and missions when returning from a game
-        await _initializeMissions();
-        if (!mounted) return;
-        setState(() {
-          _loadHomeData();
-        });
-      });
-    } finally {
-      _openingGame = false;
-    }
+
+  Future<void> _load() async {
+    final name = await _stats.getUserName();
+    final avatar = await _stats.getUserAvatarEmoji();
+    final last = await GamePrefsService.getLastPlayedGame();
+    final daily = await GamePrefsService.getDailyChallengeGame(
+        [for (final game in gameCatalog) game.title]);
+    final resume = await SavedGames.resume(last);
+    if (!mounted) return;
+    setState(() {
+      _resume = resume;
+      _name = name;
+      _avatar = avatar;
+      _last = findGame(last);
+      _daily = findGame(daily) ?? gameCatalog.first;
+    });
+  }
+
+  Future<void> _open(GameInfo game, {WidgetBuilder? resume}) async {
+    await openGame(context, game, resume: resume);
+    await _load();
   }
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      body: Container(
-        decoration: BoxDecoration(
-          gradient: LinearGradient(
-            begin: Alignment.topLeft,
-            end: Alignment.bottomRight,
-            colors: [
-              Colors.transparent,
-              Colors.black.withValues(alpha: 0.1),
-              Colors.transparent,
-            ],
-          ),
-        ),
-        child: SafeArea(
-          child: RefreshIndicator(
-            onRefresh: () async {
-              setState(() {
-                _loadHomeData();
-              });
-            },
-            child: SingleChildScrollView(
-              physics: const BouncingScrollPhysics(),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
-                child: FutureBuilder<Map<String, dynamic>>(
-                  future: _homeData,
-                  builder: (context, snapshot) {
-                    if (snapshot.connectionState == ConnectionState.waiting) {
-                      return const Center(child: CircularProgressIndicator());
-                    }
-                    if (snapshot.hasError) {
-                      return Center(child: Text('Error: ${snapshot.error}', style: const TextStyle(color: Colors.white)));
-                    }
-
-                    final data = snapshot.data ?? {};
-                    final lastPlayed = data['lastPlayed'];
-
-                    return Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        const SizedBox(height: 20),
-                        _buildUserProfile(),
-                        const SizedBox(height: 25),
-                        _buildHeader(),
-                        const SizedBox(height: 30),
-
-                        _buildQuickActions(lastPlayed),
-                        const SizedBox(height: 35),
-                        
-                        // Compact Daily Missions at bottom
-                        _buildCompactDailyMissions(),
-                        const SizedBox(height: 100), // Added padding for tab view
-                      ],
-                    );
-                  },
-                ),
+    return SafeArea(
+      bottom: false,
+      child: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 620),
+          child: ListView(
+            padding: const EdgeInsets.fromLTRB(18, 10, 18, 24),
+            children: [
+              _buildHeader(),
+              const SizedBox(height: 16),
+              _buildFeatured(),
+              const SizedBox(height: 22),
+              Row(
+                children: [
+                  Expanded(
+                      child: Text('Quick play', style: AppText.display(22))),
+                  TextButton(
+                    onPressed: widget.onSeeAll,
+                    child: Text('See all',
+                        style: AppText.body(14,
+                            color: AppColors.teal, weight: FontWeight.w600)),
+                  ),
+                ],
               ),
-            ),
+              const SizedBox(height: 6),
+              _buildQuickPlay(),
+              const SizedBox(height: 22),
+              Text('Today\'s missions', style: AppText.display(22)),
+              const SizedBox(height: 10),
+              for (final mission in _missions.dailyMissions) _mission(mission),
+            ],
           ),
         ),
       ),
@@ -203,438 +123,229 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
   }
 
   Widget _buildHeader() {
-    return ScaleTransition(
-      scale: _heroAnimation,
-      child: Column(
+    final level = _stats.levelProgress;
+    return Panel(
+      child: Row(
         children: [
-          Text(
-            'Game Hub: Fun Challenges',
-            textAlign: TextAlign.center,
-            style: GoogleFonts.fredoka(
-              fontWeight: FontWeight.w700,
-              fontSize: 34,
-              height: 1.1,
-              color: Colors.white,
+          Container(
+            width: 56,
+            height: 56,
+            alignment: Alignment.center,
+            decoration: const BoxDecoration(
+              shape: BoxShape.circle,
+              gradient:
+                  LinearGradient(colors: [AppColors.violet, AppColors.sky]),
             ),
+            // A picture in a circle: it does not grow with the text.
+                    child: Text(_avatar,
+                        textScaler: TextScaler.noScaling,
+                        style: const TextStyle(fontSize: 30)),
           ),
-          const SizedBox(height: 8),
-          Text(
-            '🎮 Play, Compete, Have Fun! 🚀',
-            style: GoogleFonts.poppins(
-              color: Colors.white.withValues(alpha: 0.9),
-              fontSize: 16,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-
-  
-  Widget _buildQuickActions(String? lastPlayed) {
-    return Row(
-      children: [
-        if (lastPlayed != null && _gameScreens.containsKey(lastPlayed))
+          const SizedBox(width: 14),
           Expanded(
-            child: _Quick3DAction(
-              icon: Icons.replay,
-              title: 'Play',
-              subtitle: lastPlayed,
-              gradient: const LinearGradient(
-                colors: [Color(0xFF667EEA), Color(0xFF764BA2)],
-              ),
-              onTap: () => _navigateToGame(_gameScreens[lastPlayed]!, lastPlayed),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('Hi, $_name!',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: AppText.display(21)),
+                const SizedBox(height: 7),
+                _Bar(level.current / level.needed, AppColors.teal),
+                const SizedBox(height: 5),
+                Text(
+                    'Level ${level.level}  •  '
+                    '${level.current}/${level.needed} XP',
+                    style: AppText.body(12, color: AppColors.muted)),
+              ],
             ),
           ),
-        if (lastPlayed != null) const SizedBox(width: 12),
-        Expanded(
-          child: _Quick3DAction(
-            icon: Icons.shuffle,
-            title: 'Quick Play',
-            subtitle: 'Random Game',
-            gradient: const LinearGradient(
-              colors: [Color(0xFFFF6B6B), Color(0xFFFF8E53)],
+          const SizedBox(width: 12),
+          Semantics(
+            label: '${_stats.dayStreak} day streak',
+            excludeSemantics: true,
+            child: Column(
+              children: [
+                Icon(Icons.local_fire_department_rounded,
+                    size: 30,
+                    color: _stats.dayStreak > 0
+                        ? AppColors.gold
+                        : Colors.white.withValues(alpha: .3)),
+                Text('${_stats.dayStreak}', style: AppText.display(18)),
+              ],
             ),
-            onTap: () {
-              final randomGameKey = (_gameScreens.keys.toList()..shuffle()).first;
-              _navigateToGame(_gameScreens[randomGameKey]!, randomGameKey);
-            },
           ),
-        ),
-      ],
-    );
-  }
-
-
-
-  Widget _buildCompactDailyMissions() {
-    if (_missions.isEmpty) {
-      return Container(
-        padding: const EdgeInsets.all(16),
-        margin: const EdgeInsets.symmetric(horizontal: 20),
-        decoration: BoxDecoration(
-          gradient: LinearGradient(
-            begin: Alignment.topLeft,
-            end: Alignment.bottomRight,
-            colors: [
-              Colors.white.withValues(alpha: 0.1),
-              Colors.white.withValues(alpha: 0.05),
-            ],
-          ),
-          borderRadius: BorderRadius.circular(16),
-          border: Border.all(color: Colors.white.withValues(alpha: 0.2)),
-        ),
-        child: Row(
-          children: [
-            const Icon(Icons.emoji_events, color: Colors.amber, size: 20),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Text(
-                'Daily Missions loading...',
-                style: GoogleFonts.poppins(
-                  color: Colors.white.withValues(alpha: 0.8),
-                  fontSize: 14,
-                ),
-              ),
-            ),
-          ],
-        ),
-      );
-    }
-
-    return Container(
-      margin: const EdgeInsets.symmetric(horizontal: 20),
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        gradient: LinearGradient(
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-          colors: [
-            Colors.white.withValues(alpha: 0.15),
-            Colors.white.withValues(alpha: 0.08),
-          ],
-        ),
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: Colors.white.withValues(alpha: 0.25)),
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withValues(alpha: 0.1),
-            blurRadius: 10,
-            offset: const Offset(0, 4),
-          ),
-        ],
-      ),
-      child: Column(
-        children: [
-          // Header
-          Row(
-            children: [
-              Container(
-                padding: const EdgeInsets.all(8),
-                decoration: BoxDecoration(
-                  color: Colors.amber.withValues(alpha: 0.2),
-                  borderRadius: BorderRadius.circular(8),
-                ),
-                child: const Icon(Icons.emoji_events, color: Colors.amber, size: 16),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Text(
-                  'Daily Missions',
-                  style: GoogleFonts.fredoka(
-                    color: Colors.white,
-                    fontSize: 16,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-              ),
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                decoration: BoxDecoration(
-                  color: Colors.white.withValues(alpha: 0.2),
-                  borderRadius: BorderRadius.circular(12),
-                ),
-                child: Text(
-                  '${_missions.where((m) => m.isCompleted).length}/${_missions.length}',
-                  style: GoogleFonts.poppins(
-                    color: Colors.white,
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 12),
-          // Missions list - compact
-          ...List.generate(_missions.length, (index) {
-            final mission = _missions[index];
-            return Padding(
-              padding: const EdgeInsets.only(bottom: 8),
-              child: Row(
-                children: [
-                  // Status indicator
-                  Container(
-                    width: 16,
-                    height: 16,
-                    decoration: BoxDecoration(
-                      color: mission.isCompleted 
-                          ? Colors.green
-                          : Colors.white.withValues(alpha: 0.3),
-                      shape: BoxShape.circle,
-                    ),
-                    child: mission.isCompleted 
-                        ? const Icon(Icons.check, size: 10, color: Colors.white)
-                        : null,
-                  ),
-                  const SizedBox(width: 12),
-                  // Mission text
-                  Expanded(
-                    child: Text(
-                      mission.description,
-                      style: GoogleFonts.poppins(
-                        color: Colors.white.withValues(alpha: 0.9),
-                        fontSize: 13,
-                        decoration: mission.isCompleted 
-                            ? TextDecoration.lineThrough 
-                            : TextDecoration.none,
-                      ),
-                    ),
-                  ),
-                  // Progress
-                  Text(
-                    '${mission.progress}/${mission.goal}',
-                    style: GoogleFonts.poppins(
-                      color: Colors.white.withValues(alpha: 0.7),
-                      fontSize: 11,
-                      fontWeight: FontWeight.w500,
-                    ),
-                  ),
-                ],
-              ),
-            );
-          }),
         ],
       ),
     );
   }
 
-  // Helper function to get mission type display text
-  String _getMissionTypeText(MissionType type) {
-    switch (type) {
-      case MissionType.playGamesInARow:
-        return 'STREAK';
-      case MissionType.beatPersonalBest:
-        return 'HIGH SCORE';
-      case MissionType.tryNewGame:
-        return 'EXPLORE';
-    }
-  }
-
-  Widget _buildUserProfile() {
-    return ScaleTransition(
-      scale: _heroAnimation,
+  Widget _buildFeatured() {
+    return Pressable(
+      onTap: () => _open(_daily),
+      label: 'Game of the day, ${_daily.title}',
       child: Container(
-        padding: const EdgeInsets.all(20),
+        padding: const EdgeInsets.all(18),
         decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(26),
           gradient: LinearGradient(
             begin: Alignment.topLeft,
             end: Alignment.bottomRight,
+            // Darkened so that white text stays readable on every color.
             colors: [
-              Colors.white.withValues(alpha: 0.25),
-              Colors.white.withValues(alpha: 0.15),
+              Color.lerp(_daily.from, Colors.black, .48)!,
+              Color.lerp(_daily.to, Colors.black, .58)!,
             ],
           ),
-          borderRadius: BorderRadius.circular(20),
+          border: Border.all(color: _daily.from.withValues(alpha: .5)),
         ),
         child: Row(
           children: [
-            // User Avatar
-            Container(
-              width: 50,
-              height: 50,
-              decoration: BoxDecoration(
-                gradient: const LinearGradient(
-                  colors: [Color(0xFF667EEA), Color(0xFF764BA2)],
-                ),
-                shape: BoxShape.circle,
-                boxShadow: [
-                  BoxShadow(
-                    color: Colors.white.withValues(alpha: 0.3),
-                    blurRadius: 8,
-                    spreadRadius: 1,
-                  ),
-                ],
-              ),
-              child: const Icon(
-                Icons.person,
-                color: Colors.white,
-                size: 28,
-              ),
-            ),
-            const SizedBox(width: 16),
-            // User Info
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(
-                    'Level 5',
-      style: GoogleFonts.fredoka(
-                      fontSize: 18,
-        fontWeight: FontWeight.w700,
-        color: Colors.white,
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                  // Experience Progress Bar
-                  Container(
-                    height: 8,
-                    decoration: BoxDecoration(
-                      color: Colors.white.withValues(alpha: 0.3),
-                      borderRadius: BorderRadius.circular(4),
-                    ),
-                    child: FractionallySizedBox(
-                      alignment: Alignment.centerLeft,
-                      widthFactor: 0.7, // 70% progress
-                      child: Container(
-                        decoration: BoxDecoration(
-                          gradient: const LinearGradient(
-                            colors: [Color(0xFF4ECDC4), Color(0xFF44A08D)],
-                          ),
-                          borderRadius: BorderRadius.circular(4),
-                        ),
-                      ),
-                    ),
-                  ),
+                  Text('GAME OF THE DAY',
+                      style: AppText.body(12,
+                          weight: FontWeight.w700,
+                          color: Color.lerp(_daily.from, Colors.white, .4)!)),
                   const SizedBox(height: 4),
-                  Text(
-                    '1,250 / 1,800 XP',
-                    style: GoogleFonts.poppins(
-                      fontSize: 12,
-                      color: Colors.white.withValues(alpha: 0.8),
-                    ),
+                  Text(_daily.title, style: AppText.display(27)),
+                  Text(_daily.subtitle, style: AppText.body(14)),
+                  const SizedBox(height: 12),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 18, vertical: 8),
+                    decoration: BoxDecoration(
+                        color: Colors.white,
+                        borderRadius: BorderRadius.circular(14)),
+                    child: Text('Play now',
+                        style: AppText.display(16, color: AppColors.night)),
                   ),
                 ],
               ),
             ),
+            const SizedBox(width: 12),
+            GameIcon(
+                kind: _daily.icon,
+                from: _daily.from,
+                to: _daily.to,
+                size: 112,
+                animation: loop),
           ],
         ),
       ),
     );
   }
-}
 
-class _Quick3DAction extends StatefulWidget {
-  final IconData icon;
-  final String title;
-  final String? subtitle;
-  final Gradient gradient;
-  final VoidCallback onTap;
-  
-  const _Quick3DAction({
-    required this.icon,
-    required this.title,
-    this.subtitle,
-    required this.gradient,
-    required this.onTap,
-  });
-
-  @override
-  State<_Quick3DAction> createState() => _Quick3DActionState();
-}
-
-class _Quick3DActionState extends State<_Quick3DAction> with SingleTickerProviderStateMixin {
-  late AnimationController _controller;
-  late Animation<double> _scaleAnimation;
-  bool _isPressed = false;
-
-  @override
-  void initState() {
-    super.initState();
-    _controller = AnimationController(
-      duration: const Duration(milliseconds: 150),
-      vsync: this,
-    );
-    _scaleAnimation = Tween<double>(
-      begin: 1.0,
-      end: 0.95,
-    ).animate(CurvedAnimation(
-      parent: _controller,
-      curve: Curves.easeInOut,
-    ));
-  }
-
-  @override
-  void dispose() {
-    _controller.dispose();
-    super.dispose();
-  }
-  
-  @override
-  Widget build(BuildContext context) {
-    return GestureDetector(
-      onTapDown: (_) {
-        setState(() => _isPressed = true);
-        _controller.forward();
-      },
-      onTapUp: (_) {
-        setState(() => _isPressed = false);
-        _controller.reverse();
-        widget.onTap();
-      },
-      onTapCancel: () {
-        setState(() => _isPressed = false);
-        _controller.reverse();
-      },
-      child: AnimatedBuilder(
-        animation: _scaleAnimation,
-        builder: (context, child) {
-          return Transform.scale(
-            scale: _scaleAnimation.value,
-            child: Container(
-              height: 120,
-              padding: const EdgeInsets.all(12),
-              decoration: BoxDecoration(
-                gradient: widget.gradient,
-                borderRadius: BorderRadius.circular(20),
-                boxShadow: [
-                  BoxShadow(
-                    color: widget.gradient.colors.first.withValues(alpha: 0.4),
-                    blurRadius: _isPressed ? 8 : 15,
-                    spreadRadius: _isPressed ? 1 : 3,
-                    offset: Offset(0, _isPressed ? 3 : 8),
-                  ),
-                ],
-              ),
+  Widget _buildQuickPlay() {
+    final games = [
+      // The game of the day has its own card, unless there is one to finish.
+      if (_last != null && (_last != _daily || _resume != null)) _last!,
+      for (final game in gameCatalog)
+        if (game != _last && game != _daily) game,
+    ].take(6).toList();
+    return SizedBox(
+      height: 100 + MediaQuery.textScalerOf(context).scale(24),
+      child: ListView.separated(
+        scrollDirection: Axis.horizontal,
+        clipBehavior: Clip.none,
+        itemCount: games.length,
+        separatorBuilder: (_, __) => const SizedBox(width: 14),
+        itemBuilder: (_, i) {
+          final game = games[i];
+          final resume = game == _last ? _resume : null;
+          return Pressable(
+            onTap: () => _open(game, resume: resume),
+            label: resume != null ? 'Continue ${game.title}' : game.title,
+            child: SizedBox(
+              width: 82,
               child: Column(
-                mainAxisAlignment: MainAxisAlignment.center,
                 children: [
-                  Icon(widget.icon, color: Colors.white, size: 32),
-                  const SizedBox(height: 8),
-                  Text(
-                    widget.title,
-                    style: GoogleFonts.poppins(
-                      fontWeight: FontWeight.w600,
-                      color: Colors.white,
-                      fontSize: 16,
-                    ),
+                  GameIcon(
+                      kind: game.icon,
+                      from: game.from,
+                      to: game.to,
+                      size: 78,
+                      animation: loop),
+                  const SizedBox(height: 9),
+                  FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Text(resume != null ? 'Continue' : game.title,
+                        style: AppText.body(12,
+                            weight: FontWeight.w600,
+                            color: resume != null
+                                ? AppColors.teal
+                                : Colors.white)),
                   ),
-                  if (widget.subtitle != null)
-                    Text(
-                      widget.subtitle!,
-                      style: GoogleFonts.poppins(
-                        color: Colors.white,
-                        fontSize: 12,
-                      ),
-                      textAlign: TextAlign.center,
-                    ),
                 ],
               ),
             ),
           );
         },
+      ),
+    );
+  }
+
+  Widget _mission(Mission mission) {
+    final icon = switch (mission.type.type) {
+      MissionType.playGamesInARow => Icons.sports_esports_rounded,
+      MissionType.beatPersonalBest => Icons.emoji_events_rounded,
+      MissionType.tryNewGame => Icons.explore_rounded,
+    };
+    final done = mission.isCompleted;
+    final color = done ? AppColors.teal : AppColors.gold;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: Panel(
+        tint: done ? AppColors.teal : null,
+        padding: const EdgeInsets.all(14),
+        child: Row(
+          children: [
+            Icon(done ? Icons.check_circle_rounded : icon,
+                size: 30, color: color),
+            const SizedBox(width: 14),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(mission.description,
+                      style: AppText.body(14, weight: FontWeight.w600)),
+                  const SizedBox(height: 8),
+                  _Bar(mission.progressPercentage, color),
+                ],
+              ),
+            ),
+            const SizedBox(width: 12),
+            Text(mission.progressText,
+                style: AppText.display(15, color: color)),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _Bar extends StatelessWidget {
+  final double value;
+  final Color color;
+
+  const _Bar(this.value, this.color);
+
+  @override
+  Widget build(BuildContext context) {
+    return TweenAnimationBuilder<double>(
+      tween: Tween(begin: 0, end: value),
+      duration: context.motion(600),
+      curve: Curves.easeOutCubic,
+      builder: (_, t, __) => ClipRRect(
+        borderRadius: BorderRadius.circular(4),
+        child: LinearProgressIndicator(
+          value: t,
+          minHeight: 7,
+          color: color,
+          backgroundColor: Colors.white.withValues(alpha: .12),
+        ),
       ),
     );
   }

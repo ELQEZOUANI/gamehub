@@ -1,511 +1,380 @@
-// lib/games/2048/game_2048_screen.dart
-import 'dart:math';
+import 'dart:async';
 import 'dart:convert';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
-import 'package:google_fonts/google_fonts.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import 'package:audioplayers/audioplayers.dart';
-import 'package:vibration/vibration.dart';
-import 'widgets/tile_widget.dart';
+
+import '../../core/app_theme.dart';
+import '../../core/cosmic.dart';
+import '../../core/fx.dart';
+import '../../core/game_results.dart';
+import '../../core/motion.dart';
 import '../../services/stats_service.dart';
-import '../../app_shell.dart';
+import 'logic/game_2048.dart';
 
 class Game2048Screen extends StatefulWidget {
   final int gridSize;
-  const Game2048Screen({super.key, this.gridSize = 4});
+
+  /// Lets tests start from a known board.
+  final Game2048? initialGame;
+
+  const Game2048Screen({super.key, this.gridSize = 4, this.initialGame});
+
+  static const lastSizeKey = 'gameStateLastSize';
+  static String saveKey(int size) => 'gameState${size}x$size';
+
   @override
   State<Game2048Screen> createState() => _Game2048ScreenState();
 }
 
-class _Game2048ScreenState extends State<Game2048Screen> with TickerProviderStateMixin {
-  late int _gridSize;
-  late List<List<int>> _grid;
-  final Random _random = Random();
-  int _score = 0;
-  int _bestScore = 0;
-  bool _isGameWon = false;
-  final AudioPlayer _audioPlayer = AudioPlayer();
-  
-  // Unified galaxy background animation
-  late AnimationController _backgroundController;
-  
+class _Game2048ScreenState extends State<Game2048Screen> {
+  late final Game2048 _game = widget.initialGame ?? Game2048(widget.gridSize);
+  bool _ready = false;
+  bool _dialogOpen = false;
+  Offset? _dragStart;
+  int _best = 0;
+
+  /// Changes with every new game, so that what the last one still had planned
+  /// (its end dialog) cannot appear over the next.
+  int _run = 0;
+
+  String get _statId =>
+      '${StatsService.game2048}_${widget.gridSize}x${widget.gridSize}';
+  String get _saveKey => Game2048Screen.saveKey(widget.gridSize);
+
   @override
   void initState() {
     super.initState();
-    _gridSize = widget.gridSize;
-    _grid = List.generate(_gridSize, (_) => List.generate(_gridSize, (_) => 0));
-    
-    // Initialize unified background animation
-    _backgroundController = AnimationController(
-      duration: const Duration(seconds: 30),
-      vsync: this,
-    )..repeat();
-    
-    _loadGame();
-  }
-  
-  @override
-  void dispose() {
-    _audioPlayer.dispose();
-    _backgroundController.dispose();
-    super.dispose();
-  }
-  
-  Future<void> _saveGame() async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setInt('bestScore${_gridSize}x$_gridSize', _bestScore);
-    String gameState = jsonEncode({'grid': _grid, 'score': _score});
-    await prefs.setString('gameState${_gridSize}x$_gridSize', gameState);
+    unawaited(_load());
   }
 
-  Future<void> _loadGame() async {
+  Future<void> _load() async {
+    final stats = StatsService();
+    await stats.initialize();
     final prefs = await SharedPreferences.getInstance();
-    _bestScore = prefs.getInt('bestScore${_gridSize}x$_gridSize') ?? 0;
-    String? gameStateString = prefs.getString('gameState${_gridSize}x$_gridSize');
-    if (gameStateString != null) {
+    if (widget.initialGame == null) {
       try {
-        var gameState = jsonDecode(gameStateString);
-        _score = gameState['score'];
-        _grid = (gameState['grid'] as List).map((row) => (row as List).map((item) => item as int).toList()).toList();
-      } catch (e) {
-        _startGameWithDefaultTiles();
+        _game.loadJson(jsonDecode(prefs.getString(_saveKey)!)
+            as Map<String, dynamic>);
+        if (_game.isOver) _game.start();
+      } catch (_) {
+        // Nothing saved, or a save that cannot be read.
+        _game.start();
       }
-    } else {
-      _startGameWithDefaultTiles();
     }
-    setState(() {});
-  }
-  
-  void _startGameWithDefaultTiles() {
+    if (!mounted) return;
     setState(() {
-      _grid = List.generate(_gridSize, (_) => List.generate(_gridSize, (_) => 0));
-      _score = 0;
-      _isGameWon = false;
-      
-      // Add default tiles based on grid size
-      if (_gridSize == 3) {
-        // 3x3 - Add 3 tiles
-        _grid[0][0] = 2;
-        _grid[1][1] = 2;
-        _grid[2][0] = 2;
-      } else if (_gridSize == 4) {
-        // 4x4 - Add 4 tiles  
-        _grid[0][0] = 2;
-        _grid[1][1] = 2;
-        _grid[2][2] = 4;
-        _grid[3][0] = 2;
-      } else if (_gridSize == 5) {
-        // 5x5 - Add 5 tiles
-        _grid[0][0] = 2;
-        _grid[1][1] = 4;
-        _grid[2][2] = 2;
-        _grid[3][1] = 2;
-        _grid[4][3] = 4;
-      }
-      _saveGame();
+      _best = stats.getBestScore(gameID: _statId);
+      _ready = true;
     });
   }
 
-  void _startGame({bool fromInit = false}) {
-    if (!fromInit) {
-      _startGameWithDefaultTiles();
-    }
+  Future<void> _save() async {
+    final state = jsonEncode({
+      'grid': _game.grid,
+      'score': _game.score,
+      'keepPlaying': _game.keepPlaying,
+    });
+    final prefs = await SharedPreferences.getInstance();
+    await Future.wait([
+      prefs.setString(_saveKey, state),
+      prefs.setInt(Game2048Screen.lastSizeKey, widget.gridSize),
+    ]);
   }
 
-  Future<void> _playSound(String soundFile) async {
-    // This is a robust way to play sound
-    try {
-      await _audioPlayer.play(AssetSource('audio/$soundFile'));
-      // Use debugPrint to see in the console if it's trying to play
-      debugPrint("Playing sound: $soundFile");
-    } catch (e) {
-      debugPrint("Error playing sound '$soundFile': $e");
-    }
-  }
-  
-  void _addRandomTile() {
-    List<Point<int>> emptyTiles = [];
-    for (int i = 0; i < _gridSize; i++) {
-      for (int j = 0; j < _gridSize; j++) {
-        if (_grid[i][j] == 0) emptyTiles.add(Point(i, j));
-      }
-    }
-    if (emptyTiles.isNotEmpty) {
-      var pos = emptyTiles[_random.nextInt(emptyTiles.length)];
-      _grid[pos.x][pos.y] = _random.nextInt(10) == 0 ? 4 : 2;
-    }
-  }
-  
-  void _handleSwipe(DragEndDetails details) {
-    final Offset velocity = details.velocity.pixelsPerSecond;
-    if (velocity.dx.abs() > velocity.dy.abs()) {
-      if (velocity.dx > 0) {
-        _moveRight();
-      } else {
-        _moveLeft();
-      }
-    } else {
-      if (velocity.dy > 0) {
-        _moveDown();
-      } else {
-        _moveUp();
-      }
-    }
-  }
+  Future<bool> _record() => GameResults.record(
+      gameTitle: '2048', statId: _statId, score: _game.score);
 
-  List<int> _slideAndMergeRow(List<int> row) {
-    List<int> newRow = row.where((val) => val != 0).toList();
-    for (int i = 0; i < newRow.length - 1; i++) {
-      if (newRow[i] == newRow[i + 1]) {
-        newRow[i] *= 2;
-        _playSound('merge.mp3');
-        if (newRow[i] == 2048 && !_isGameWon) {
-          _isGameWon = true;
-          Future.delayed(const Duration(milliseconds: 500), () => _showGameEndDialog(title: 'You Win! 🎉', content: 'You have reached the 2048 tile!'));
-        }
-        _score += newRow[i];
-        if (_score > _bestScore) {
-          _bestScore = _score;
-        }
-        newRow.removeAt(i + 1);
-      }
-    }
-    while (newRow.length < _gridSize) {
-      newRow.add(0);
-    }
-    return newRow;
-  }
-
-  bool _isGameOver() {
-    for (int i = 0; i < _gridSize; i++) {
-      for (int j = 0; j < _gridSize; j++) {
-        if (_grid[i][j] == 0) return false;
-        if (j < _gridSize - 1 && _grid[i][j] == _grid[i][j + 1]) return false;
-        if (i < _gridSize - 1 && _grid[i][j] == _grid[i + 1][j]) return false;
-      }
-    }
-    return true;
-  }
-
-  void _checkGameOver() {
-    if (_isGameOver()) {
-      Future.delayed(const Duration(milliseconds: 500), () => _showGameEndDialog(title: 'Game Over!', content: 'No more possible moves.'));
-    }
-  }
-
-  void _showGameEndDialog({required String title, required String content}) {
-    showDialog(
-      context: context,
-      barrierDismissible: false,
-      builder: (context) {
-        return Dialog(
-          backgroundColor: Colors.transparent,
-          child: Container(
-            padding: const EdgeInsets.all(24),
-            decoration: BoxDecoration(
-              color: Colors.white.withValues(alpha: 0.15),
-              borderRadius: BorderRadius.circular(20),
-              border: Border.all(color: Colors.white.withValues(alpha: 0.3)),
-              boxShadow: [
-                BoxShadow(
-                  color: title.contains("Win") 
-                      ? const Color(0xFF4ECDC4).withValues(alpha: 0.3) 
-                      : const Color(0xFFFF6B6B).withValues(alpha: 0.3),
-                  blurRadius: 20,
-                  spreadRadius: 2,
-                ),
-              ],
-            ),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(
-                  title,
-                  style: GoogleFonts.orbitron(
-                    fontSize: 24,
-                    fontWeight: FontWeight.bold,
-                    color: Colors.white,
-                    shadows: [
-                      Shadow(
-                        color: title.contains("Win")
-                            ? const Color(0xFF4ECDC4).withValues(alpha: 0.8)
-                            : const Color(0xFFFF6B6B).withValues(alpha: 0.8),
-                        blurRadius: 10,
-                      ),
-                    ],
-                  ),
-                ),
-                const SizedBox(height: 16),
-                Text(
-                  content,
-                  style: GoogleFonts.orbitron(
-                    fontSize: 16,
-                    color: Colors.white.withValues(alpha: 0.9),
-                  ),
-                  textAlign: TextAlign.center,
-                ),
-                const SizedBox(height: 24),
-                ElevatedButton(
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: const Color(0xFF4ECDC4),
-                    foregroundColor: Colors.white,
-                    padding: const EdgeInsets.symmetric(horizontal: 32, vertical: 12),
-                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-                  ),
-                  onPressed: () {
-                    Navigator.of(context).pop();
-                    _startGame();
-                  },
-                  child: Text(
-                    'Play Again',
-                    style: GoogleFonts.orbitron(fontWeight: FontWeight.bold),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        );
-      },
-    );
-  }
-  
-  void _performMove(Function moveFn) async {
-    if (_isGameWon) return;
-    List<List<int>> originalGrid = _grid.map((row) => List<int>.from(row)).toList();
-    moveFn();
-    bool changed = false;
-    for (int i = 0; i < _gridSize; i++) {
-      if (originalGrid[i].join(',') != _grid[i].join(',')) {
-        changed = true;
-        break;
-      }
-    }
-    if (changed) {
-      _playSound('move.mp3');
-      Vibration.vibrate(duration: 50, amplitude: 128);
-      setState(() {
-        _addRandomTile();
-        _checkGameOver();
-      });
-      _saveGame();
-      // Record game result in centralized stats
-      await StatsService().recordGameResult(
-        gameID: '${StatsService.game2048}_${_gridSize}x$_gridSize',
-        score: _bestScore,
+  Future<void> _askNewGame() async {
+    if (!_ready) return;
+    // The board just reached its goal: that dialog offers a new game itself.
+    if (_dialogOpen && !_game.isOver) return;
+    if (_game.inProgress) {
+      final confirmed = await askConfirm(
+        context,
+        title: 'Start a new game?',
+        message: 'You will lose this board. Your score of ${_game.score} '
+            'will be saved.',
+        confirm: 'New game',
+        cancel: 'Keep playing',
       );
+      if (!confirmed || !mounted) return;
+    }
+    _newGame();
+  }
+
+  void _newGame() {
+    // Giving up a game counts it, once, with the score it reached.
+    if (_game.score > 0 && !_game.isOver) unawaited(_record());
+    _restart();
+  }
+
+  void _restart() {
+    _run++;
+    _dialogOpen = false;
+    setState(() {
+      _best = math.max(_best, _game.score);
+      _game.start();
+    });
+    unawaited(_save());
+  }
+
+  void _move(MoveDirection direction) {
+    if (!_ready || _dialogOpen) return;
+    final points = _game.move(direction);
+    if (points == null) return;
+    points > 0 ? Fx.good() : Fx.move();
+    setState(_game.addRandomTile);
+    unawaited(_save());
+
+    if (_game.isOver) {
+      unawaited(_onOver());
+    } else if (_game.reachedTarget && !_game.keepPlaying) {
+      _onTarget();
     }
   }
 
-  void _moveLeft() => _performMove(() { for (int i = 0; i < _gridSize; i++) {
-    _grid[i] = _slideAndMergeRow(_grid[i]);
-  } });
-  void _moveRight() => _performMove(() { for (int i = 0; i < _gridSize; i++) {
-    _grid[i] = _slideAndMergeRow(_grid[i].reversed.toList()).reversed.toList();
-  } });
-  void _moveUp() => _performMove(() { _grid = _transposeGrid(_grid); for (int i = 0; i < _gridSize; i++) {
-    _grid[i] = _slideAndMergeRow(_grid[i]);
-  } _grid = _transposeGrid(_grid); });
-  void _moveDown() => _performMove(() { _grid = _transposeGrid(_grid); for (int i = 0; i < _gridSize; i++) {
-    _grid[i] = _slideAndMergeRow(_grid[i].reversed.toList()).reversed.toList();
-  } _grid = _transposeGrid(_grid); });
+  Future<void> _onOver() async {
+    _dialogOpen = true;
+    final run = _run;
+    // Saved on its own, so leaving during the pause cannot lose the result.
+    final result = _record();
+    unawaited(SharedPreferences.getInstance()
+        .then((prefs) => prefs.remove(_saveKey)));
+    final newBest = await result;
+    await Future<void>.delayed(const Duration(milliseconds: 500));
+    if (!mounted || run != _run) return;
+    await showResultDialog(
+      context,
+      title: 'No more moves',
+      score: _game.score,
+      best: math.max(_best, _game.score),
+      newBest: newBest,
+      color: AppColors.violet,
+      actions: [
+        ResultAction('Play again', _restart, icon: Icons.replay_rounded),
+        ResultAction('Back to menu', () => Navigator.of(context).pop()),
+      ],
+    );
+    if (run == _run) _dialogOpen = false;
+  }
 
-  List<List<int>> _transposeGrid(List<List<int>> grid) {
-    List<List<int>> transposed = List.generate(_gridSize, (_) => List.generate(_gridSize, (_) => 0));
-    for (int i = 0; i < _gridSize; i++) {
-      for (int j = 0; j < _gridSize; j++) {
-        transposed[j][i] = grid[i][j];
-      }
+  Future<void> _onTarget() async {
+    _dialogOpen = true;
+    final run = _run;
+    await Future<void>.delayed(const Duration(milliseconds: 400));
+    if (!mounted || run != _run) return;
+    await showResultDialog(
+      context,
+      title: 'You made ${_game.target}!',
+      message: 'Keep going to push your score even higher.',
+      celebrate: true,
+      color: AppColors.gold,
+      actions: [
+        ResultAction('Keep playing', () {
+          _game.keepPlaying = true;
+          unawaited(_save());
+        }, icon: Icons.trending_up_rounded),
+        ResultAction('New game', _newGame),
+      ],
+    );
+    if (run == _run) _dialogOpen = false;
+  }
+
+  void _onPanUpdate(DragUpdateDetails details) {
+    final start = _dragStart;
+    if (start == null) return;
+    final delta = details.localPosition - start;
+    if (delta.distance < 22) return;
+    _dragStart = null; // One move per swipe.
+    if (delta.dx.abs() > delta.dy.abs()) {
+      _move(delta.dx > 0 ? MoveDirection.right : MoveDirection.left);
+    } else {
+      _move(delta.dy > 0 ? MoveDirection.down : MoveDirection.up);
     }
-    return transposed;
   }
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: Colors.transparent,
-      appBar: AppBar(
-        backgroundColor: Colors.transparent,
-        elevation: 0,
-        iconTheme: const IconThemeData(color: Colors.white),
-      ),
-      body: Stack(
-        children: [
-          // Galaxy Background
-          RepaintBoundary(
-            child: AnimatedBuilder(
-              animation: _backgroundController,
-              builder: (context, child) {
-                return Stack(
-                  children: [
-                    Positioned.fill(
-                      child: CustomPaint(
-                        painter: GalaxyPainter(_backgroundController.value),
-                        size: Size.infinite,
-                      ),
-                    ),
-                    Positioned.fill(
-                      child: CustomPaint(
-                        painter: NebulaPainter(_backgroundController.value),
-                        size: Size.infinite,
-                      ),
-                    ),
-                    Positioned.fill(
-                      child: CustomPaint(
-                        painter: StarsPainter(_backgroundController.value),
-                        size: Size.infinite,
-                      ),
-                    ),
-                  ],
-                );
-              },
+    return GameScaffold(
+      title: '2048',
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onPanStart: (d) => _dragStart = d.localPosition,
+        onPanUpdate: _onPanUpdate,
+        // Swipes stay available to VoiceOver, without joining the scores, the
+        // board and the button into one.
+        child: Semantics(
+          container: true,
+          explicitChildNodes: true,
+          child: Column(
+          children: [
+            StatRow([
+              StatPill(label: 'SCORE', value: '${_game.score}'),
+              StatPill(
+                  label: 'BEST',
+                  value: '${math.max(_best, _game.score)}',
+                  color: AppColors.gold),
+              StatPill(
+                  label: 'GOAL',
+                  value: '${_game.target}',
+                  color: AppColors.teal),
+            ]),
+            const SizedBox(height: 16),
+            Expanded(
+              child: Center(
+                child: AspectRatio(
+                  aspectRatio: 1,
+                  child: _ready
+                      ? Semantics(
+                          label: _describeBoard(),
+                          excludeSemantics: true,
+                          child: _buildBoard())
+                      : const SizedBox.shrink(),
+                ),
+              ),
             ),
-          ),
-          // Foreground content
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16.0),
-            child: Column(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    Text(
-                      '2048',
-                      style: GoogleFonts.bebasNeue(
-                          fontSize: 82,
-                          color: Colors.white,
-                          letterSpacing: 2,
-                          shadows: [
-                            Shadow(
-                              color: const Color(0xFF667EEA).withValues(alpha: 0.8),
-                              blurRadius: 10,
-                            ),
-                          ]),
-                    ),
-                    _buildScoreDisplay(),
-                  ],
-                ),
-                const SizedBox(height: 30),
-                // THIS IS THE FIX - WE PUT THE GESTUREDETECTOR BACK
-                GestureDetector(
-                  onVerticalDragEnd: _handleSwipe,
-                  onHorizontalDragEnd: _handleSwipe,
-                  child: Container(
-                    decoration: BoxDecoration(
-                      color: Colors.white.withValues(alpha: 0.7),
-                      borderRadius: BorderRadius.circular(6),
-                    ),
-                    child: GridView.builder(
-                      shrinkWrap: true,
-                      physics: const NeverScrollableScrollPhysics(),
-                      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                          crossAxisCount: _gridSize),
-                      itemCount: _gridSize * _gridSize,
-                      itemBuilder: (context, index) {
-                        int row = index ~/ _gridSize;
-                        int col = index % _gridSize;
-                        int number = _grid.isNotEmpty ? _grid[row][col] : 0;
-                        return TileWidget(number: number);
-                      },
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 20),
-                
-                // Cosmic New Game Button - Above tab view
-                Container(
-                  margin: const EdgeInsets.only(bottom: 100), // Space above tab view
-                  child: ElevatedButton.icon(
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: Colors.white.withValues(alpha: 0.15),
-                      foregroundColor: Colors.white,
-                      padding: const EdgeInsets.symmetric(horizontal: 32, vertical: 16),
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(20),
-                        side: BorderSide(
-                          color: Colors.white.withValues(alpha: 0.3),
-                          width: 1,
-                        ),
-                      ),
-                      elevation: 0,
-                    ),
-                    onPressed: () => _startGame(),
-                    icon: const Icon(Icons.refresh, color: Colors.white),
-                    label: Text(
-                      'New Game',
-                      style: GoogleFonts.orbitron(
-                        fontSize: 16, 
-                        fontWeight: FontWeight.bold,
-                        color: Colors.white,
-                        shadows: [
-                          Shadow(
-                            color: const Color(0xFF667EEA).withValues(alpha: 0.8),
-                            blurRadius: 10,
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
-              ],
+            const SizedBox(height: 16),
+            BigButton(
+              label: 'New game',
+              icon: Icons.refresh_rounded,
+              secondary: true,
+              onTap: () => unawaited(_askNewGame()),
             ),
-          ),
-        ],
+          ],
+        ),
+        ),
       ),
     );
   }
 
-  Widget _buildScoreDisplay() {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.end,
-      children: [
-        Row(
+  String _describeBoard() => [
+        for (final (i, row) in _game.grid.indexed)
+          'Row ${i + 1}: '
+              '${[for (final v in row) v == 0 ? 'empty' : '$v'].join(', ')}',
+      ].join('. ');
+
+  Widget _buildBoard() {
+    return LayoutBuilder(builder: (context, constraints) {
+      const pad = 8.0;
+      final cell = (constraints.maxWidth - pad * 2) / _game.size;
+
+      Widget slot(int row, int col, Widget child, {Key? key}) =>
+          AnimatedPositioned(
+            key: key,
+            duration: context.motion(110),
+            curve: Curves.easeOut,
+            left: pad + col * cell,
+            top: pad + row * cell,
+            width: cell,
+            height: cell,
+            child: Padding(padding: EdgeInsets.all(cell * .055), child: child),
+          );
+
+      return Container(
+        decoration: BoxDecoration(
+          color: AppColors.surface.withValues(alpha: .9),
+          borderRadius: BorderRadius.circular(22),
+          border: Border.all(color: Colors.white.withValues(alpha: .12)),
+        ),
+        child: Stack(
           children: [
-            Text("SCORE", style: GoogleFonts.bebasNeue(fontSize: 20, color: Colors.white.withValues(alpha: 0.8))),
-            const SizedBox(width: 8),
-            AnimatedSwitcher(
-              duration: const Duration(milliseconds: 300),
-              transitionBuilder: (Widget child, Animation<double> animation) {
-                return FadeTransition(opacity: animation, child: child);
-              },
-              child: Text(
-                _score.toString(),
-                key: ValueKey<int>(_score),
-                style: GoogleFonts.bebasNeue(
-                  fontSize: 28, 
-                  color: Colors.white,
-                  shadows: [
-                    Shadow(
-                      color: const Color(0xFF667EEA).withValues(alpha: 0.8),
-                      blurRadius: 10,
+            for (var r = 0; r < _game.size; r++)
+              for (var c = 0; c < _game.size; c++)
+                slot(
+                  r,
+                  c,
+                  DecoratedBox(
+                    decoration: BoxDecoration(
+                      color: Colors.white.withValues(alpha: .06),
+                      borderRadius: BorderRadius.circular(cell * .16),
                     ),
-                  ],
-                ),
-              ),
-            ),
-          ],
-        ),
-        Row(
-          children: [
-            Text("BEST", style: GoogleFonts.bebasNeue(fontSize: 20, color: Colors.white.withValues(alpha: 0.8))),
-            const SizedBox(width: 8),
-            Text(
-              _bestScore.toString(),
-              style: GoogleFonts.bebasNeue(
-                fontSize: 28, 
-                color: Colors.white,
-                shadows: [
-                  Shadow(
-                    color: const Color(0xFF667EEA).withValues(alpha: 0.8),
-                    blurRadius: 10,
                   ),
-                ],
+                ),
+            for (final tile in _game.swallowed)
+              slot(tile.row, tile.col, _TileFace(tile.value, cell),
+                  key: ValueKey(tile.id)),
+            for (final tile in _game.tiles)
+              slot(
+                tile.row,
+                tile.col,
+                _Pop(
+                  key: ValueKey((tile.id, tile.value)),
+                  from: tile.merged ? 1.16 : .3,
+                  child: _TileFace(tile.value, cell),
+                ),
+                key: ValueKey(tile.id),
               ),
-            ),
           ],
         ),
-      ],
+      );
+    });
+  }
+}
+
+/// Plays once when a tile appears or merges.
+class _Pop extends StatelessWidget {
+  final double from;
+  final Widget child;
+
+  const _Pop({super.key, required this.from, required this.child});
+
+  @override
+  Widget build(BuildContext context) {
+    return TweenAnimationBuilder<double>(
+      tween: Tween(begin: context.reduceMotion ? 1 : from, end: 1),
+      duration: const Duration(milliseconds: 190),
+      curve: Curves.easeOut,
+      builder: (_, scale, child) => Transform.scale(scale: scale, child: child),
+      child: child,
+    );
+  }
+}
+
+class _TileFace extends StatelessWidget {
+  final int value;
+  final double cell;
+
+  const _TileFace(this.value, this.cell);
+
+  static const _colors = {
+    2: Color(0xFFE9ECFB),
+    4: Color(0xFFC9D2FA),
+    8: Color(0xFF8FB4FF),
+    16: Color(0xFF5B8DF6),
+    32: Color(0xFF7C6CFF),
+    64: Color(0xFF9B4DEB),
+    128: Color(0xFFD648B8),
+    256: Color(0xFFF0476F),
+    512: Color(0xFFF26B3A),
+    1024: Color(0xFFF59A23),
+    2048: Color(0xFFFFC531),
+    4096: Color(0xFF35D0A5),
+  };
+
+  @override
+  Widget build(BuildContext context) {
+    final color = _colors[value] ?? const Color(0xFF20B8D8);
+    final ink = color.computeLuminance() > .42
+        ? const Color(0xFF1B2145)
+        : Colors.white;
+    return Container(
+      padding: EdgeInsets.all(cell * .12),
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: [Color.lerp(color, Colors.white, .2)!, color],
+        ),
+        borderRadius: BorderRadius.circular(cell * .16),
+      ),
+      child: Center(
+        child: FittedBox(
+          fit: BoxFit.scaleDown,
+          child: Text('$value', style: AppText.display(cell * .42, color: ink)),
+        ),
+      ),
     );
   }
 }

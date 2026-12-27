@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
@@ -29,48 +30,178 @@ class StatsService extends ChangeNotifier {
   static const String gameSimonSays = 'simon_says';
 
   static const String gameWordGuess = 'word_guess';
+  static const String gameSnake = 'snake_game';
+  static const String gameSudoku = 'sudoku';
+  static const String gameTowerBuilder = 'tower_builder';
+
+  static const String _streakCountKey = 'day_streak_count';
+  static const String _streakDayKey = 'day_streak_last_day';
+
+  // Bests that older versions kept outside this service.
+  static const String _legacyReactionKey = 'quick_reaction_highscore';
+  static const List<String> _legacyBestKeys = [
+    _legacyReactionKey,
+    'simonSays_bestScore',
+    'towerBuilder_bestScore',
+    'memory_best_score',
+    'bestScore3x3',
+    'bestScore4x4',
+    'bestScore5x5',
+  ];
+
+  Future<void>? _initializing;
+  int _streakCount = 0;
+  String? _streakDay;
 
   /// Initialize the service - must be called before using
-  Future<void> initialize() async {
-    if (_isInitialized) return;
-    
+  Future<void> initialize() => _initializing ??= _initialize();
+
+  Future<void> _initialize() async {
     await _loadStatsFromDisk();
+    final prefs = await SharedPreferences.getInstance();
+    // Not getInt and getString: those throw when the saved type is wrong.
+    final count = prefs.get(_streakCountKey);
+    final day = prefs.get(_streakDayKey);
+    _streakCount = count is int && count > 0 ? count : 0;
+    _streakDay = day is String ? day : null;
+
+    // Quick Reaction bests were never saved here before: bring them over.
+    final legacy = prefs.get(_legacyReactionKey);
+    final legacyBest = legacy is int ? legacy : 0;
+    if (legacyBest > getBestScore(gameID: gameQuickReaction)) {
+      final stats = _stats[gameQuickReaction] ??=
+          GameStats(gameID: gameQuickReaction);
+      stats.bestScore = legacyBest;
+    }
     _isInitialized = true;
-    debugPrint('📊 StatsService initialized with ${_stats.length} games');
+    notifyListeners();
   }
 
-  /// Private function to load statistics from disk
+  /// Forgets everything held in memory, as if the app had just started.
+  @visibleForTesting
+  void resetForTest() {
+    _stats = {};
+    _isInitialized = false;
+    _fileIntact = false;
+    _saving = Future.value();
+    _initializing = null;
+    _streakCount = 0;
+    _streakDay = null;
+  }
+
+  static String dayKey(DateTime day) =>
+      '${day.year}-${day.month.toString().padLeft(2, '0')}-'
+      '${day.day.toString().padLeft(2, '0')}';
+
+  /// Days in a row with at least one game, 0 once a day was missed.
+  int get dayStreak {
+    final now = DateTime.now();
+    final yesterday = DateTime(now.year, now.month, now.day - 1);
+    final alive =
+        _streakDay == dayKey(now) || _streakDay == dayKey(yesterday);
+    return alive ? _streakCount : 0;
+  }
+
+  Future<void> _updateStreak() async {
+    final today = dayKey(DateTime.now());
+    if (_streakDay == today) return;
+    _streakCount = dayStreak + 1;
+    _streakDay = today;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setInt(_streakCountKey, _streakCount);
+    await prefs.setString(_streakDayKey, today);
+  }
+
+  /// Wins of a game that scores 1 per win and 0 otherwise.
+  int getWins({required String gameID}) =>
+      _stats[gameID]?.totalScore.round() ?? 0;
+
+  /// Win/lose games only: other games have scores, not wins.
+  int get totalWins =>
+      getWins(gameID: gameTicTacToe) + getWins(gameID: gameRockPaperScissors);
+
+  /// Percentage of won games among the win/lose games.
+  double get winRate {
+    final games = getGamesPlayed(gameID: gameTicTacToe) +
+        getGamesPlayed(gameID: gameRockPaperScissors);
+    return games == 0 ? 0 : totalWins / games * 100;
+  }
+
+  /// Experience earned by playing: 20 per game and 10 more per win.
+  int get xp => totalGamesPlayed * 20 + totalWins * 10;
+
+  /// Level n needs n * 100 XP to complete.
+  ({int level, int current, int needed}) get levelProgress {
+    var level = 1;
+    var rest = xp;
+    while (rest >= level * 100) {
+      rest -= level * 100;
+      level++;
+    }
+    return (level: level, current: rest, needed: level * 100);
+  }
+
+  /// The saved statistics, the copy from before the last change, and the file
+  /// that is being written.
+  Future<(File, File, File)> _files() async {
+    final folder = (await getApplicationDocumentsDirectory()).path;
+    return (
+      File('$folder/$_statsFileName'),
+      File('$folder/$_statsFileName.bak'),
+      File('$folder/$_statsFileName.tmp'),
+    );
+  }
+
+  /// Bytes that are not text are replaced instead of failing the whole file.
+  static Future<String?> _read(File file) async => await file.exists()
+      ? utf8.decode(await file.readAsBytes(), allowMalformed: true)
+      : null;
+
   Future<void> _loadStatsFromDisk() async {
+    _stats = {};
+    _fileIntact = false;
     try {
-      final directory = await getApplicationDocumentsDirectory();
-      final file = File('${directory.path}/$_statsFileName');
-      
-      if (await file.exists()) {
-        final jsonString = await file.readAsString();
-        _stats = GameStatsCollection.decodeStatsMap(jsonString);
-        debugPrint('📂 Loaded ${_stats.length} game statistics from disk');
-      } else {
-        _stats = {};
-        debugPrint('📂 No existing statistics file found, starting fresh');
+      final (file, backup, _) = await _files();
+      final text = await _read(file);
+      var saved = const <String, GameStats>{};
+      try {
+        saved = GameStatsCollection.decode(await _read(backup) ?? '', {}).stats;
+      } catch (error) {
+        debugPrint('The copy of the scores cannot be read: $error');
       }
-    } catch (e) {
-      debugPrint('❌ Error loading stats from disk: $e');
-      _stats = {};
+      if (text == null) {
+        _stats = {...saved};
+        return;
+      }
+      final (:stats, :intact) = GameStatsCollection.decode(text, saved);
+      _stats = stats;
+      _fileIntact = intact;
+      if (!intact) await _saveStatsToDisk();
+    } catch (error) {
+      debugPrint('Scores cannot be loaded: $error');
     }
   }
 
-  /// Private function to save statistics to disk
-  Future<void> _saveStatsToDisk() async {
+  /// True while the file is known to be good enough to become the copy.
+  bool _fileIntact = false;
+
+  // One save at a time: two games can end together.
+  Future<void> _saving = Future.value();
+
+  Future<void> _saveStatsToDisk() => _saving = _saving.then((_) => _write());
+
+  /// Writes a new file next to the old one and then swaps them, so that a
+  /// crash or a full disk leaves the old scores as they were.
+  Future<void> _write() async {
     try {
-      final directory = await getApplicationDocumentsDirectory();
-      final file = File('${directory.path}/$_statsFileName');
-      
-      final jsonString = GameStatsCollection.encodeStatsMap(_stats);
-      await file.writeAsString(jsonString);
-      
-      debugPrint('💾 Saved ${_stats.length} game statistics to disk');
-    } catch (e) {
-      debugPrint('❌ Error saving stats to disk: $e');
+      final (file, backup, fresh) = await _files();
+      await fresh.writeAsString(GameStatsCollection.encodeStatsMap(_stats),
+          flush: true);
+      if (_fileIntact && await file.exists()) await file.copy(backup.path);
+      await fresh.rename(file.path);
+      _fileIntact = true;
+    } catch (error) {
+      debugPrint('Scores cannot be saved: $error');
     }
   }
 
@@ -93,6 +224,8 @@ class StatsService extends ChangeNotifier {
     // Store back in the map
     _stats[gameID] = gameStats;
     
+    await _updateStreak();
+
     // Persist to disk
     await _saveStatsToDisk();
     
@@ -155,7 +288,22 @@ class StatsService extends ChangeNotifier {
   /// Reset all statistics
   Future<void> resetAllStats() async {
     _stats.clear();
+    _streakCount = 0;
+    _streakDay = null;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove(_streakCountKey);
+    await prefs.remove(_streakDayKey);
+    for (final key in _legacyBestKeys) {
+      await prefs.remove(key);
+    }
     await _saveStatsToDisk();
+    try {
+      // Or the erased scores could come back from it.
+      final (_, backup, _) = await _files();
+      if (await backup.exists()) await backup.delete();
+    } catch (error) {
+      debugPrint('The copy of the scores cannot be deleted: $error');
+    }
     notifyListeners();
     debugPrint('🔄 Reset all game statistics');
   }
@@ -203,10 +351,10 @@ class StatsService extends ChangeNotifier {
     if (!_isInitialized) await initialize();
     final stats = getStats(gameID: gameTicTacToe);
     return {
-      'wins': stats?.bestScore ?? 0,
+      'wins': getWins(gameID: gameTicTacToe),
       'games': stats?.gamesPlayed ?? 0,
       'winRate': stats?.hasBeenPlayed == true 
-          ? ((stats!.bestScore / stats.gamesPlayed) * 100).round()
+          ? (stats!.averageScore * 100).round()
           : 0,
     };
   }

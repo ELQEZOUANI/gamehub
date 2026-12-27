@@ -1,555 +1,308 @@
-// lib/games/tic_tac_toe/tic_tac_toe_screen.dart
-
+import 'dart:async';
 import 'dart:math';
+
 import 'package:flutter/material.dart';
-import 'package:google_fonts/google_fonts.dart';
-import 'package:audioplayers/audioplayers.dart';
-import 'logic/models.dart';
+
+import '../../core/app_theme.dart';
+import '../../core/cosmic.dart';
+import '../../core/fx.dart';
+import '../../core/game_results.dart';
+import '../../core/motion.dart';
 import '../../services/stats_service.dart';
-import '../../app_shell.dart';
-import 'dart:async'; // Added for Timer
+import 'logic/models.dart';
+import 'logic/tic_tac_toe_logic.dart';
 
 class TicTacToeScreen extends StatefulWidget {
   final GameMode mode;
   final BotDifficulty? difficulty;
 
-  const TicTacToeScreen({
-    super.key,
-    required this.mode,
-    this.difficulty,
-  });
+  const TicTacToeScreen({super.key, required this.mode, this.difficulty});
 
   @override
   State<TicTacToeScreen> createState() => _TicTacToeScreenState();
 }
 
-class _TicTacToeScreenState extends State<TicTacToeScreen> with TickerProviderStateMixin {
-  late List<String> _board;
-  late bool _isPlayerXTurn;
-  String _winnerText = '';
-  bool _gameInProgress = true;
-  bool _isBotThinking = false; // To show bot thinking indicator
-  Timer? _botMoveTimer; // To cancel bot move if game restarts
-  final Random _random = Random();
-  final AudioPlayer _audioPlayer = AudioPlayer();
+class _TicTacToeScreenState extends State<TicTacToeScreen> {
+  static const _xColor = AppColors.teal;
+  static const _oColor = AppColors.coral;
 
-  // Galaxy background animations
-  late AnimationController _galaxyController;
-  late AnimationController _starsController;
-  late AnimationController _nebulaController;
-  late Animation<double> _galaxyAnimation;
-  late Animation<double> _starsAnimation;
-  late Animation<double> _nebulaAnimation;
+  final _random = Random();
+  List<String> _board = List.filled(9, '');
+  bool _xTurn = true;
+  bool _over = false;
+  List<int>? _line;
+  Timer? _timer;
+  int _xWins = 0;
+  int _oWins = 0;
 
-  @override
-  void initState() {
-    super.initState();
-    
-    // Galaxy animations
-    _galaxyController = AnimationController(duration: const Duration(seconds: 30), vsync: this)..repeat();
-    _starsController = AnimationController(duration: const Duration(seconds: 3), vsync: this)..repeat(reverse: true);
-    _nebulaController = AnimationController(duration: const Duration(seconds: 15), vsync: this)..repeat(reverse: true);
-    _galaxyAnimation = CurvedAnimation(parent: _galaxyController, curve: Curves.linear);
-    _starsAnimation = CurvedAnimation(parent: _starsController, curve: Curves.easeInOut);
-    _nebulaAnimation = CurvedAnimation(parent: _nebulaController, curve: Curves.easeInOut);
-    
-    _startNewGame();
-  }
+  bool get _vsBot => widget.mode == GameMode.playerVsBot;
 
   @override
   void dispose() {
-    _audioPlayer.dispose();
-    _galaxyController.dispose();
-    _starsController.dispose();
-    _nebulaController.dispose();
-    _botMoveTimer?.cancel(); // Important: cancel timer on dispose
+    _timer?.cancel();
     super.dispose();
   }
 
-  void _startNewGame() {
+  void _newGame() {
+    _timer?.cancel();
     setState(() {
       _board = List.filled(9, '');
-      _isPlayerXTurn = true;
-      _winnerText = '';
-      _gameInProgress = true;
-      _isBotThinking = false; // Reset thinking indicator
-      _botMoveTimer?.cancel(); // Cancel any pending bot move
+      _xTurn = true;
+      _over = false;
+      _line = null;
     });
   }
 
-  Future<void> _playSound(String soundFile) async {
-    try {
-      await _audioPlayer.play(AssetSource('audio/$soundFile'));
-    } catch (e) {
-      debugPrint("Error playing sound '$soundFile': $e");
+  void _tap(int index) {
+    if (_over || _board[index].isNotEmpty || (_vsBot && !_xTurn)) return;
+    _place(index);
+    if (!_over && _vsBot) {
+      _timer = Timer(const Duration(milliseconds: 550), () {
+        _place(TicTacToeLogic.botMove(
+            _board, widget.difficulty ?? BotDifficulty.easy, _random));
+      });
     }
   }
 
-  void _handleTap(int index) async {
-    if (!_gameInProgress || _board[index].isNotEmpty || _winnerText.isNotEmpty || _isBotThinking ||
-        (widget.mode == GameMode.playerVsBot && !_isPlayerXTurn)) {
-      return;
-    }
-    
-    // Play sound on every valid tap
-    _playSound('tictactoe_click.mp3');
+  void _place(int index) {
+    Fx.click();
+    setState(() {
+      _board[index] = _xTurn ? 'X' : 'O';
+      _xTurn = !_xTurn;
+    });
+    final winner = TicTacToeLogic.winner(_board);
+    if (winner == null && _board.contains('')) return;
 
     setState(() {
-      _board[index] = _isPlayerXTurn ? 'X' : 'O';
-      _isPlayerXTurn = !_isPlayerXTurn;
+      _over = true;
+      _line = TicTacToeLogic.winningLine(_board);
+      if (winner == 'X') _xWins++;
+      if (winner == 'O') _oWins++;
     });
-
-    // Check for winner after player move
-    bool gameEnded = await _checkWinner();
-    
-    // Only trigger bot move if game hasn't ended and it's bot mode
-    if (!gameEnded && _gameInProgress && widget.mode == GameMode.playerVsBot && 
-        !_isPlayerXTurn && _winnerText.isEmpty) {
-      setState(() {
-        _isBotThinking = true;
-      });
-      // Play sound on bot move as well
-      _playSound('tictactoe_click.mp3');
-      _botMoveTimer = Timer(const Duration(milliseconds: 600), _botMove);
-    }
+    // With two people on one device there is no "you": the game counts for
+    // missions but not as your win or loss.
+    unawaited(GameResults.record(
+      gameTitle: 'Tic-Tac-Toe',
+      statId: StatsService.gameTicTacToe,
+      score: _vsBot && winner == 'X' ? 1 : 0,
+      countInStats: _vsBot,
+    ));
+    _timer = Timer(const Duration(milliseconds: 900), () => _showEnd(winner));
   }
 
-  void _botMove() async {
-    if (!_gameInProgress || _winnerText.isNotEmpty || !mounted) {
-      setState(() {
-        _isBotThinking = false;
-      });
-      return;
-    }
-
-    int? move;
-
-    if (widget.difficulty == BotDifficulty.hard) {
-      move = _findBestMoveHard();
-    } 
-    else if (widget.difficulty == BotDifficulty.medium) {
-      move = _findBestMoveMedium();
-    }
-    
-    move ??= _findRandomMove();
-    
-    if (move != null && move >= 0 && move < 9 && _board[move].isEmpty && 
-        _winnerText.isEmpty && _gameInProgress) {
-      final int botMove = move; // Safe cast since we checked move != null
-      setState(() {
-        _board[botMove] = 'O';
-        _isPlayerXTurn = true; // Switch back to player
-        _isBotThinking = false;
-      });
-      
-      await _checkWinner();
-    }
-  }
-
-  int? _findBestMoveMedium() {
-    for (int i = 0; i < 9; i++) {
-      if (_board[i].isEmpty) {
-        _board[i] = 'O';
-        if (_evaluateBoard() == 10) {
-          _board[i] = '';
-          return i;
-        }
-        _board[i] = '';
-      }
-    }
-
-    for (int i = 0; i < 9; i++) {
-      if (_board[i].isEmpty) {
-        _board[i] = 'X';
-        if (_evaluateBoard() == -10) {
-          _board[i] = '';
-          return i;
-        }
-        _board[i] = '';
-      }
-    }
-    return null;
-  }
-
-  int? _findRandomMove() {
-    List<int> emptySpots = [];
-    for (int i = 0; i < _board.length; i++) {
-      if (_board[i].isEmpty) {
-        emptySpots.add(i);
-      }
-    }
-    if (emptySpots.isNotEmpty) {
-      return emptySpots[_random.nextInt(emptySpots.length)];
-    }
-    return null;
-  }
-  
-  int? _findBestMoveHard() {
-    int bestVal = -1000;
-    int bestMove = -1;
-
-    for (int i = 0; i < 9; i++) {
-      if (_board[i].isEmpty) {
-        _board[i] = 'O';
-        int moveVal = _minimax(0, false);
-        _board[i] = '';
-
-        if (moveVal > bestVal) {
-          bestMove = i;
-          bestVal = moveVal;
-        }
-      }
-    }
-    return bestMove == -1 ? null : bestMove;
-  }
-
-  int _minimax(int depth, bool isMaximizing) {
-    int score = _evaluateBoard();
-
-    if (score == 10) return score - depth;
-    if (score == -10) return score + depth;
-    if (!_board.contains('')) return 0;
-
-    if (isMaximizing) {
-      int best = -1000;
-      for (int i = 0; i < 9; i++) {
-        if (_board[i].isEmpty) {
-          _board[i] = 'O';
-          best = max(best, _minimax(depth + 1, !isMaximizing));
-          _board[i] = '';
-        }
-      }
-      return best;
-    } else {
-      int best = 1000;
-      for (int i = 0; i < 9; i++) {
-        if (_board[i].isEmpty) {
-          _board[i] = 'X';
-          best = min(best, _minimax(depth + 1, !isMaximizing));
-          _board[i] = '';
-        }
-      }
-      return best;
-    }
-  }
-
-  int _evaluateBoard() {
-    const List<List<int>> lines = [ [0, 1, 2], [3, 4, 5], [6, 7, 8], [0, 3, 6], [1, 4, 7], [2, 5, 8], [0, 4, 8], [2, 4, 6] ];
-    for (var line in lines) {
-      String first = _board[line[0]];
-      if (first.isNotEmpty && first == _board[line[1]] && first == _board[line[2]]) {
-        if (first == 'O') return 10;
-        if (first == 'X') return -10;
-      }
-    }
-    return 0;
-  }
-
-  Future<bool> _checkWinner() async {
-    if (_winnerText.isNotEmpty || !_gameInProgress) return true; // Already has a winner
-    
-    int score = _evaluateBoard();
-    if (score == 10) {
-      setState(() { 
-        _winnerText = widget.mode == GameMode.playerVsBot ? 'Bot Wins! 🤖' : 'Player O Wins! 🎉';
-        _gameInProgress = false;
-      });
-      // Record game result in centralized stats (O wins)
-      await StatsService().recordGameResult(
-        gameID: StatsService.gameTicTacToe,
-        score: 1, // Win = 1 point
-      );
-      Future.delayed(const Duration(milliseconds: 500), () {
-        if (mounted) _showEndDialog(_winnerText);
-      });
-      return true;
-    } else if (score == -10) {
-      setState(() { 
-        _winnerText = widget.mode == GameMode.playerVsBot ? 'You Win! 🎉' : 'Player X Wins! 🎉';
-        _gameInProgress = false;
-      });
-      // Record game result in centralized stats (X wins)
-      await StatsService().recordGameResult(
-        gameID: StatsService.gameTicTacToe,
-        score: 1, // Win = 1 point
-      );
-      Future.delayed(const Duration(milliseconds: 500), () {
-        if (mounted) _showEndDialog(_winnerText);
-      });
-      return true;
-    } else if (!_board.contains('')) {
-      setState(() { 
-        _winnerText = 'It\'s a Draw! 🤝';
-        _gameInProgress = false;
-      });
-      // Record game result in centralized stats (Draw)
-      await StatsService().recordGameResult(
-        gameID: StatsService.gameTicTacToe,
-        score: 0, // Draw = 0 points
-      );
-      Future.delayed(const Duration(milliseconds: 500), () {
-        if (mounted) _showEndDialog(_winnerText);
-      });
-      return true;
-    }
-    return false;
-  }
-
-  void _showEndDialog(String message) {
-    showDialog(
-      context: context,
-      barrierDismissible: false,
-      builder: (context) {
-        return Dialog(
-          backgroundColor: Colors.transparent,
-          child: Container(
-            padding: const EdgeInsets.all(24),
-            decoration: BoxDecoration(
-              color: Colors.white.withValues(alpha:0.15),
-              borderRadius: BorderRadius.circular(20),
-              border: Border.all(color: Colors.white.withValues(alpha:0.3)),
-              boxShadow: [
-                BoxShadow(
-                  color: const Color(0xFF667EEA).withValues(alpha:0.3),
-                  blurRadius: 20,
-                  spreadRadius: 2,
-                ),
-              ],
-            ),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(
-                  'Game Over',
-                  style: GoogleFonts.orbitron(
-                    fontSize: 24,
-                    fontWeight: FontWeight.bold,
-                    color: Colors.white,
-                    shadows: [
-                      Shadow(
-                        color: const Color(0xFF4ECDC4).withValues(alpha:0.8),
-                        blurRadius: 10,
-                      ),
-                    ],
-                  ),
-                ),
-                const SizedBox(height: 16),
-                Text(
-                  message,
-                  style: GoogleFonts.orbitron(
-                    fontSize: 18,
-                    color: Colors.white.withValues(alpha:0.9),
-                  ),
-                  textAlign: TextAlign.center,
-                ),
-                const SizedBox(height: 24),
-                ElevatedButton(
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: const Color(0xFF4ECDC4),
-                    foregroundColor: Colors.white,
-                    padding: const EdgeInsets.symmetric(horizontal: 32, vertical: 12),
-                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-                  ),
-                  onPressed: () {
-                    Navigator.of(context).pop();
-                    _startNewGame();
-                  },
-                  child: Text(
-                    'Play Again',
-                    style: GoogleFonts.orbitron(fontWeight: FontWeight.bold),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        );
+  void _showEnd(String? winner) {
+    final youWon = winner == 'X' || (winner != null && !_vsBot);
+    youWon ? Fx.good() : Fx.bad();
+    showResultDialog(
+      context,
+      title: switch (winner) {
+        null => 'It\'s a draw',
+        'X' => _vsBot ? 'You win!' : 'X wins!',
+        _ => _vsBot ? 'Bot wins' : 'O wins!',
       },
+      message: winner == 'O' && _vsBot ? 'So close. Try again!' : null,
+      celebrate: youWon,
+      color: winner == 'O' ? _oColor : _xColor,
+      actions: [
+        ResultAction('Play again', _newGame, icon: Icons.replay_rounded),
+        ResultAction('Back to menu', () => Navigator.of(context).pop()),
+      ],
     );
   }
-  
+
   @override
   Widget build(BuildContext context) {
-    String appBarTitle;
-    if (widget.mode == GameMode.playerVsPlayer) {
-      appBarTitle = 'Player vs Player';
-    } else {
-      appBarTitle = 'Player vs Bot (${widget.difficulty.toString().split('.').last})';
-    }
-    
-    return Scaffold(
-      backgroundColor: Colors.transparent,
-      body: Stack(
+    final level = switch (widget.difficulty) {
+      BotDifficulty.medium => 'Medium bot',
+      BotDifficulty.hard => 'Hard bot',
+      _ => 'Easy bot',
+    };
+    return GameScaffold(
+      title: _vsBot ? level : '2 players',
+      accent: AppColors.coral,
+      actions: [
+        RoundIconButton(
+            icon: Icons.refresh_rounded, label: 'New game', onTap: _newGame),
+      ],
+      child: Column(
         children: [
-          // Galaxy Background
-          Positioned.fill(
-            child: AnimatedBuilder(
-              animation: Listenable.merge([_galaxyAnimation, _nebulaAnimation]),
-              builder: (context, child) {
-                return CustomPaint(
-                  painter: NebulaPainter(_nebulaAnimation.value),
-                  child: CustomPaint(
-                    painter: GalaxyPainter(_galaxyAnimation.value),
-                    child: AnimatedBuilder(
-                      animation: _starsAnimation,
-                      builder: (context, child) {
-                        return CustomPaint(
-                          painter: StarsPainter(_starsAnimation.value),
-                        );
-                      },
-                    ),
-                  ),
-                );
-              },
-            ),
-          ),
-          // Foreground content
-          Column(
+          Row(
             children: [
-              AppBar(
-                backgroundColor: Colors.transparent,
-                elevation: 0,
-                iconTheme: const IconThemeData(color: Colors.white),
-                title: Text(
-                  appBarTitle,
-                  style: GoogleFonts.orbitron(
-                    color: Colors.white,
-                    fontWeight: FontWeight.w700,
-                    shadows: [
-                      Shadow(
-                        color: const Color(0xFF667EEA).withValues(alpha:0.8),
-                        blurRadius: 10,
-                      ),
-                    ],
-                  ),
-                ),
-              ),
               Expanded(
-                child: Center(
-                  child: Padding(
-                    padding: const EdgeInsets.all(24.0),
-                    child: Column(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        Text(
-                          _getTurnText(),
-                          style: GoogleFonts.poppins(
-                            fontSize: 28,
-                            fontWeight: FontWeight.bold,
-                            color: Colors.white,
-                            shadows: [
-                              Shadow(
-                                color: const Color(0xFF667EEA).withValues(alpha:0.8),
-                                blurRadius: 10,
-                              ),
-                            ],
-                          ),
-                          textAlign: TextAlign.center,
-                        ),
-                        const SizedBox(height: 20),
-                        Flexible(
-                          child: GridView.builder(
-                            shrinkWrap: true,
-                            physics: const NeverScrollableScrollPhysics(),
-                            gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                              crossAxisCount: 3,
-                              childAspectRatio: 1.0, // Ensure square cells
-                            ),
-                            itemCount: 9,
-                            itemBuilder: (context, index) {
-                              return GestureDetector(
-                                onTap: () => _handleTap(index),
-                                child: Container(
-                                  margin: const EdgeInsets.all(4),
-                                  decoration: BoxDecoration(
-                                    color: Colors.white.withValues(alpha:0.15),
-                                    borderRadius: BorderRadius.circular(12),
-                                    border: Border.all(
-                                      color: Colors.white.withValues(alpha:0.3),
-                                      width: 2,
-                                    ),
-                                    boxShadow: [
-                                      BoxShadow(
-                                        color: const Color(0xFF667EEA).withValues(alpha:0.2),
-                                        blurRadius: 8,
-                                        spreadRadius: 1,
-                                      ),
-                                    ],
-                                  ),
-                                  child: Center(
-                                    child: Text(
-                                      _board[index],
-                                      style: GoogleFonts.orbitron(
-                                        fontSize: 48,
-                                        fontWeight: FontWeight.bold,
-                                        color: _board[index] == 'X' 
-                                            ? const Color(0xFF4ECDC4)
-                                            : const Color(0xFFFF6B6B),
-                                        shadows: [
-                                          Shadow(
-                                            color: _board[index] == 'X' 
-                                                ? const Color(0xFF4ECDC4).withValues(alpha:0.8)
-                                                : const Color(0xFFFF6B6B).withValues(alpha:0.8),
-                                            blurRadius: 10,
-                                          ),
-                                        ],
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                              );
-                            },
-                          ),
-                        ),
-                        const SizedBox(height: 40),
-                        Container(
-                          margin: const EdgeInsets.only(bottom: 20),
-                          child: ElevatedButton.icon(
-                            style: ElevatedButton.styleFrom(
-                              backgroundColor: Colors.white.withValues(alpha:0.15),
-                              foregroundColor: Colors.white,
-                              padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 12),
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(20),
-                                side: BorderSide(color: Colors.white.withValues(alpha:0.3)),
-                              ),
-                              shadowColor: const Color(0xFF667EEA).withValues(alpha:0.3),
-                              elevation: 8,
-                            ),
-                            onPressed: _startNewGame,
-                            icon: const Icon(Icons.refresh, color: Colors.white),
-                            label: Text(
-                              'New Game',
-                              style: GoogleFonts.orbitron(
-                                fontWeight: FontWeight.bold,
-                                color: Colors.white,
-                                shadows: [
-                                  Shadow(
-                                    color: const Color(0xFF667EEA).withValues(alpha:0.8),
-                                    blurRadius: 8,
-                                  ),
+                  child: _player(_vsBot ? 'You' : 'X', 'X', _xWins, _xTurn)),
+              const SizedBox(width: 12),
+              Expanded(
+                  child: _player(_vsBot ? 'Bot' : 'O', 'O', _oWins, !_xTurn)),
+            ],
+          ),
+          const SizedBox(height: 14),
+          Text(
+            _over
+                ? 'Game over'
+                : _vsBot
+                    ? (_xTurn ? 'Your turn' : 'Bot is thinking…')
+                    : '${_xTurn ? 'X' : 'O'} to play',
+            style: AppText.display(20, color: AppColors.muted),
+          ),
+          Expanded(
+            child: Center(
+              child: Padding(
+                padding: const EdgeInsets.all(8),
+                child: AspectRatio(
+                  aspectRatio: 1,
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      Column(
+                        children: [
+                          for (var r = 0; r < 3; r++)
+                            Expanded(
+                              child: Row(
+                                children: [
+                                  for (var c = 0; c < 3; c++)
+                                    Expanded(child: _cell(r * 3 + c)),
                                 ],
                               ),
                             ),
+                        ],
+                      ),
+                      if (_line != null)
+                        IgnorePointer(
+                          child: TweenAnimationBuilder<double>(
+                            tween: Tween(begin: 0, end: 1),
+                            duration: context.motion(420),
+                            curve: Curves.easeOutCubic,
+                            builder: (_, t, __) =>
+                                CustomPaint(painter: _LinePainter(_line!, t)),
                           ),
-                        )
-                      ],
-                    ),
+                        ),
+                    ],
                   ),
                 ),
               ),
-            ],
+            ),
           ),
         ],
       ),
     );
   }
 
-  String _getTurnText() {
-    if (_winnerText.isNotEmpty) return _winnerText;
-    if (_isBotThinking) return 'Bot is thinking... 🤖';
-    if (widget.mode == GameMode.playerVsBot) {
-      return _isPlayerXTurn ? 'Your Turn (X)' : 'Bot\'s Turn (O)';
-    }
-    return 'Player ${_isPlayerXTurn ? 'X' : 'O'}\'s Turn';
+  Widget _player(String name, String mark, int wins, bool active) {
+    return AnimatedOpacity(
+      duration: context.motion(200),
+      opacity: active || _over ? 1 : .55,
+      child: Panel(
+        tint: active && !_over ? (mark == 'X' ? _xColor : _oColor) : null,
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+        child: Row(
+          children: [
+            SizedBox.square(
+                dimension: 26, child: CustomPaint(painter: _MarkPainter(mark, 1))),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(name,
+                  overflow: TextOverflow.ellipsis,
+                  style: AppText.body(15, weight: FontWeight.w600)),
+            ),
+            Text('$wins', style: AppText.display(22)),
+          ],
+        ),
+      ),
+    );
   }
+
+  Widget _cell(int index) {
+    final mark = _board[index];
+    return Semantics(
+      button: true,
+      label: 'Cell ${index + 1}, ${mark.isEmpty ? 'empty' : mark}',
+      child: GestureDetector(
+        key: ValueKey('cell$index'),
+        behavior: HitTestBehavior.opaque,
+        onTap: () => _tap(index),
+        child: Padding(
+          padding: const EdgeInsets.all(5),
+          child: Panel(
+            padding: EdgeInsets.zero,
+            child: SizedBox.expand(
+              child: mark.isEmpty
+                  ? null
+                  : TweenAnimationBuilder<double>(
+                      tween: Tween(begin: 0, end: 1),
+                      duration: context.motion(280),
+                      curve: Curves.easeOut,
+                      builder: (_, t, __) => FractionallySizedBox(
+                        widthFactor: .52,
+                        heightFactor: .52,
+                        child: CustomPaint(painter: _MarkPainter(mark, t)),
+                      ),
+                    ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Draws an X or an O as if by hand, [t] being how much is drawn.
+class _MarkPainter extends CustomPainter {
+  final String mark;
+  final double t;
+
+  _MarkPainter(this.mark, this.t);
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final w = size.width;
+    final paint = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeCap = StrokeCap.round
+      ..strokeWidth = w * .2
+      ..color = mark == 'X'
+          ? _TicTacToeScreenState._xColor
+          : _TicTacToeScreenState._oColor;
+    if (mark == 'O') {
+      canvas.drawArc((Offset.zero & size).deflate(w * .06), -pi / 2,
+          2 * pi * t, false, paint);
+      return;
+    }
+    final first = (t * 2).clamp(0.0, 1.0);
+    final second = (t * 2 - 1).clamp(0.0, 1.0);
+    canvas.drawLine(Offset.zero, Offset(w * first, w * first), paint);
+    if (second > 0) {
+      canvas.drawLine(
+          Offset(w, 0), Offset(w - w * second, w * second), paint);
+    }
+  }
+
+  @override
+  bool shouldRepaint(_MarkPainter old) => old.t != t || old.mark != mark;
+}
+
+class _LinePainter extends CustomPainter {
+  final List<int> line;
+  final double t;
+
+  _LinePainter(this.line, this.t);
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final cell = size.width / 3;
+    Offset center(int i) =>
+        Offset((i % 3 + .5) * cell, (i ~/ 3 + .5) * cell);
+    final a = center(line.first), b = center(line.last);
+    final reach = (b - a) / (b - a).distance * cell * .32;
+    canvas.drawLine(
+      a - reach,
+      Offset.lerp(a - reach, b + reach, t)!,
+      Paint()
+        ..color = Colors.white.withValues(alpha: .95)
+        ..strokeWidth = cell * .09
+        ..strokeCap = StrokeCap.round,
+    );
+  }
+
+  @override
+  bool shouldRepaint(_LinePainter old) => old.t != t;
 }

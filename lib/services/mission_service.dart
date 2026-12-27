@@ -1,12 +1,12 @@
 import 'dart:convert';
 import 'dart:math';
+import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/mission.dart';
 import '../models/mission_type.dart';
-import 'stats_service.dart';
 
 
-class MissionService {
+class MissionService extends ChangeNotifier {
   static const String _dailyMissionsKey = 'daily_missions';
   static const String _lastMissionDateKey = 'last_mission_date';
   static const String _gamesPlayedTodayKey = 'games_played_today';
@@ -79,6 +79,18 @@ class MissionService {
       type: MissionTypeData.beatPersonalBest('Tower Builder'),
       goal: 1,
     ),
+    Mission(
+      id: 'beat_best_snake',
+      description: 'Beat your best score in Snake',
+      type: MissionTypeData.beatPersonalBest('Snake'),
+      goal: 1,
+    ),
+    Mission(
+      id: 'beat_best_sudoku',
+      description: 'Beat your best score in Sudoku',
+      type: MissionTypeData.beatPersonalBest('Sudoku'),
+      goal: 1,
+    ),
 
     // Try New Game missions
     Mission(
@@ -101,16 +113,36 @@ class MissionService {
     ),
   ];
 
-  /// Initialize the mission system - call this when the app starts
-  Future<void> initialize() async {
-    await checkForNewDayAndGenerateMissions();
+  // Runs one storage operation at a time, so two games that finish together
+  // cannot overwrite each other's progress.
+  Future<void> _queue = Future.value();
+
+  Future<void> _enqueue(Future<void> Function() action) {
+    final result = _queue.then((_) => action());
+    _queue = result.catchError((Object error) {
+      debugPrint('Mission update failed: $error');
+    });
+    return result;
   }
+
+  /// Forgets everything held in memory, as if the app had just started.
+  @visibleForTesting
+  void resetForTest() {
+    _dailyMissions = [];
+    _queue = Future.value();
+  }
+
+  /// Initialize the mission system - call this when the app starts
+  Future<void> initialize() => _enqueue(() async {
+        await checkForNewDayAndGenerateMissions();
+        notifyListeners();
+      });
 
   /// Check if it's a new day and generate new missions if needed
   Future<void> checkForNewDayAndGenerateMissions() async {
     final prefs = await SharedPreferences.getInstance();
     final today = DateTime.now().toIso8601String().split('T')[0]; // YYYY-MM-DD format
-    final lastMissionDate = prefs.getString(_lastMissionDateKey);
+    final lastMissionDate = prefs.get(_lastMissionDateKey);
 
     if (lastMissionDate != today) {
       // It's a new day, generate new missions
@@ -123,6 +155,7 @@ class MissionService {
     } else {
       // Same day, load existing missions
       await _loadDailyMissions();
+      if (_dailyMissions.isEmpty) await _generateNewDailyMissions();
     }
   }
 
@@ -183,118 +216,69 @@ class MissionService {
   /// Load daily missions from local storage
   Future<void> _loadDailyMissions() async {
     final prefs = await SharedPreferences.getInstance();
-    final missionsJson = prefs.getString(_dailyMissionsKey) ?? '';
-    _dailyMissions = Mission.listFromJsonString(missionsJson);
+    final saved = prefs.get(_dailyMissionsKey);
+    _dailyMissions = Mission.listFromJsonString(saved is String ? saved : '');
   }
 
-  /// Central function to track game events and update mission progress
+  /// Updates mission progress after a finished game.
+  ///
+  /// [previousBest] is the best score from before this game.
   Future<void> trackEvent({
     required String gameID,
     required int score,
-    required bool wasNewGame,
-  }) async {
-    final prefs = await SharedPreferences.getInstance();
-    
-    // Update games played in a row counter
-    await _updateGamesInARowCounter();
-    
-    // Track if this is a new game today
-    await _trackNewGameToday(gameID);
+    required int previousBest,
+  }) =>
+      _enqueue(() async {
+        // The app may have stayed open past midnight.
+        await checkForNewDayAndGenerateMissions();
 
-    // Update mission progress
-    bool anyMissionUpdated = false;
-    
-    for (final mission in _dailyMissions) {
-      if (mission.isCompleted) continue;
+        final prefs = await SharedPreferences.getInstance();
+        final isNewToday = await isGameNewToday(gameID);
+        final before = prefs.get(_gamesPlayedTodayKey);
+        final gamesToday = (before is int && before > 0 ? before : 0) + 1;
+        await prefs.setInt(_gamesPlayedTodayKey, gamesToday);
+        if (isNewToday) await _addPlayedToday(gameID);
 
-      switch (mission.type.type) {
-        case MissionType.playGamesInARow:
-          final gamesInRow = prefs.getInt(_gamesPlayedTodayKey) ?? 0;
-          if (gamesInRow >= (mission.type.count ?? 0)) {
-            mission.complete();
-            anyMissionUpdated = true;
+        for (final mission in _dailyMissions) {
+          if (mission.isCompleted) continue;
+          switch (mission.type.type) {
+            case MissionType.playGamesInARow:
+              mission.updateProgress(min(gamesToday, mission.goal));
+            case MissionType.beatPersonalBest:
+              if (mission.type.gameID == gameID && score > previousBest) {
+                mission.complete();
+              }
+            case MissionType.tryNewGame:
+              if (isNewToday) mission.complete();
           }
-          break;
+        }
+        await _saveDailyMissions();
+        notifyListeners();
+      });
 
-        case MissionType.beatPersonalBest:
-          if (mission.type.gameID == gameID) {
-            final previousBest = await _getPreviousBestScore(gameID);
-            if (score > previousBest) {
-              mission.complete();
-              anyMissionUpdated = true;
-            }
-          }
-          break;
-
-        case MissionType.tryNewGame:
-          if (wasNewGame) {
-            mission.complete();
-            anyMissionUpdated = true;
-          }
-          break;
-      }
-    }
-
-    if (anyMissionUpdated) {
-      await _saveDailyMissions();
-    }
-  }
-
-  /// Update the games played in a row counter
-  Future<void> _updateGamesInARowCounter() async {
+  Future<void> _addPlayedToday(String gameID) async {
+    final played = await _playedToday();
     final prefs = await SharedPreferences.getInstance();
-    final currentCount = prefs.getInt(_gamesPlayedTodayKey) ?? 0;
-    await prefs.setInt(_gamesPlayedTodayKey, currentCount + 1);
-  }
-
-  /// Track if this game is new today
-  Future<void> _trackNewGameToday(String gameID) async {
-    final prefs = await SharedPreferences.getInstance();
-    final playedGamesJson = prefs.getString(_lastPlayedGamesKey) ?? '[]';
-    final playedGames = List<String>.from(
-      (playedGamesJson.isNotEmpty) 
-        ? (jsonDecode(playedGamesJson) as List<dynamic>)
-        : []
-    );
-
-    if (!playedGames.contains(gameID)) {
-      playedGames.add(gameID);
-      await prefs.setString(_lastPlayedGamesKey, jsonEncode(playedGames));
-    }
-  }
-
-  /// Get the previous best score for a game
-  Future<int> _getPreviousBestScore(String gameID) async {
-    final statsService = StatsService();
-    await statsService.initialize();
-    
-    switch (gameID) {
-      case '2048':
-        return statsService.getBestScore(gameID: '${StatsService.game2048}_4x4');
-      case 'Quick Reaction':
-        return statsService.getBestScore(gameID: StatsService.gameQuickReaction);
-      case 'Memory Match':
-        return statsService.getBestScore(gameID: StatsService.gameMemoryMatch);
-      case 'Word Guess':
-        return statsService.getBestScore(gameID: StatsService.gameWordGuess);
-      case 'Simon Says':
-        return statsService.getBestScore(gameID: StatsService.gameSimonSays);
-
-      default:
-        return 0;
-    }
+    await prefs.setString(
+        _lastPlayedGamesKey, jsonEncode([...played, gameID]));
   }
 
   /// Check if a game is new today
-  Future<bool> isGameNewToday(String gameID) async {
-    final prefs = await SharedPreferences.getInstance();
-    final playedGamesJson = prefs.getString(_lastPlayedGamesKey) ?? '[]';
-    final playedGames = List<String>.from(
-      (playedGamesJson.isNotEmpty) 
-        ? (jsonDecode(playedGamesJson) as List<dynamic>)
-        : []
-    );
-    return !playedGames.contains(gameID);
+  Future<bool> isGameNewToday(String gameID) async =>
+      !(await _playedToday()).contains(gameID);
+
+  /// Names of the games played today; what cannot be read is left out.
+  Future<List<String>> _playedToday() async {
+    final saved =
+        (await SharedPreferences.getInstance()).get(_lastPlayedGamesKey);
+    try {
+      return [
+        for (final name in jsonDecode(saved as String) as List)
+          if (name is String) name,
+      ];
+    } catch (_) {
+      return [];
+    }
   }
 
   /// Get completed missions count
